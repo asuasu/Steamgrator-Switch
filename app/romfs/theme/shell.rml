@@ -1,0 +1,125 @@
+<rml>
+<head>
+    <title>Steamgrator</title>
+    <link type="text/rcss" href="shell.rcss"/>
+</head>
+<body>
+    <!-- Copy to sdmc:/steamgrator/theme/ to customize. The app looks elements up by id and toggles these classes, so keep
+     them.
+     Text with data-i18n comes from lang/*.txt. -->
+    <div id="bg"></div>
+    <div id="top">
+        <div id="avatar"></div>
+        <div id="user"></div>
+        <div id="clock"></div>
+        <div id="sd"></div>
+        <div id="net"></div>
+    </div>
+
+    <div id="scr-busy" class="screen">
+        <div id="busy-title"></div>
+        <div id="dots"><div id="dot0" class="dot"></div><div id="dot1" class="dot"></div><div id="dot2" class="dot"></div></div>
+        <div id="busy-text"></div>
+        <div id="busy-log" class="log"></div>
+    </div>
+
+    <div id="scr-login" class="screen">
+        <div id="qr-box" data-size="456"></div>
+        <div id="login-text">
+            <div id="login-title" data-i18n="login.title"></div>
+            <div class="step"><span class="num">1</span><span data-i18n="login.step1"></span></div>
+            <div class="step"><span class="num">2</span><span data-i18n="login.step2"></span></div>
+            <div class="step"><span class="num">3</span><span data-i18n="login.step3"></span></div>
+            <div id="url-label" data-i18n="login.url_label"></div>
+            <div id="qr-url"></div>
+            <div id="login-msg"></div>
+        </div>
+    </div>
+
+    <div id="scr-library" class="screen">
+        <div id="grid-clip"><div id="grid" data-cols="6" data-rows="2"></div></div>
+        <div id="empty"></div>
+        <div id="sel-line"><div id="sel-left"><span id="sel-name"></span><span id="sel-meta"></span></div><span id="sel-count"></span></div>
+        <div id="filter">
+            <div id="filter-title" data-i18n="filter.title"></div>
+            <div id="filter-rows" data-rows="9"></div>
+            <div id="filter-more"></div>
+        </div>
+    </div>
+
+    <div id="scr-detail" class="screen">
+        <div id="d-cover"></div>
+        <div id="d-info">
+            <div id="d-name"></div>
+            <div id="d-meta"></div>
+            <div id="d-state"></div>
+            <div id="progress">
+                <div id="bar"><div id="bar-fill"></div></div>
+                <div id="p-text"></div>
+            </div>
+            </div>
+    </div>
+
+    <div id="scr-settings" class="screen">
+        <div id="set-path"></div>
+        <div id="set-title"></div>
+        <div id="set-profile"></div>
+        <div id="set-clip"><div id="set-rows" data-rows="6"></div></div>
+        <div id="set-more"></div>
+        <div id="set-info">
+            <div id="set-desc"></div>
+            <div id="set-meta"></div>
+            <div id="set-prog"><div id="set-prog-fill"></div></div>
+        </div>
+    </div>
+
+    <div id="scr-ach" class="screen">
+        <div id="ach-path"></div>
+        <div id="ach-title" data-i18n="ach.title"></div>
+        <div id="ach-count"></div>
+        <div id="ach-msg"></div>
+        <div id="ach-clip"><div id="ach-rows" data-rows="6"></div></div>
+        <div id="ach-more"></div>
+    </div>
+
+    <div id="scr-error" class="screen">
+        <div id="err-title" data-i18n="error.title"></div>
+        <div id="err-msg"></div>
+        <div id="err-log" class="log"></div>
+    </div>
+
+    <div id="acct">
+        <div id="acct-head"><div id="acct-avatar"></div><div id="acct-name"></div><div id="acct-sub"></div></div>
+        <div id="acct-rows"></div>
+    </div>
+
+    <div id="rule"></div>
+    <div id="hints"></div>
+    <div id="toasts" data-max="2"></div>
+
+    <div id="save"><div id="save-box">
+        <div id="save-title" data-i18n="save.title"></div>
+        <div id="save-game"></div>
+        <div id="save-rows"></div>
+        <div id="save-note"></div>
+    </div></div>
+
+    <div id="upd"><div id="upd-box">
+        <div id="upd-title"></div>
+        <div id="upd-ver"></div>
+        <div id="upd-text"></div>
+        <div id="upd-size"></div>
+        <div id="upd-bar"><div id="upd-fill"></div></div>
+    </div></div>
+
+    <!-- Keep in sync with wine/horizon/src/horizon_splash.c. -->
+    <div id="start">
+        <div id="start-box">
+            <div id="start-cover"></div>
+            <div id="start-title" data-i18n="launch.starting"></div>
+            <div id="start-name"></div>
+            <div id="start-bar"><div id="start-fill"></div></div>
+        </div>
+    </div>
+</body>
+</rml>

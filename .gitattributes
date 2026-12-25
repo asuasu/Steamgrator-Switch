@@ -1,0 +1,8 @@
+* text=auto
+*.sh text eol=lf
+*.bat text eol=crlf
+Dockerfile text eol=lf
+SHA256SUMS text eol=lf
+*.a binary
+*.dll binary
+*.wav binary

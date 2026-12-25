@@ -1,0 +1,5 @@
+[submodule "wine"]
+	path = wine
+	url = ../Steamgrator-Wine
+	branch = horizon
+	shallow = true
