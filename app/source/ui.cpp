@@ -1844,9 +1844,13 @@ std::string hint(const char* btn, const std::string& text, bool wide = false) {
          esc(shown) + "</span>" + esc(text) + "</div>";
 }
 
-void update_status_bar(Shared& sh) {
-  const char* cls = "busy";
+const char* net_status(const char*& cls) {
+  cls = "busy";
   const char* net = tr("net.connecting");
+  if (V.offline) {   // Offline Mode also sits in Phase::Library
+    cls = "offline";
+    return tr("net.offline");
+  }
   switch (V.phase) {
     case Phase::Library:
     case Phase::Installing: cls = "online"; net = tr("net.online"); break;
@@ -1857,6 +1861,12 @@ void update_status_bar(Shared& sh) {
     case Phase::Qr: net = tr("net.waiting_login"); break;
     case Phase::Error: cls = "offline"; net = tr("net.offline"); break;
   }
+  return net;
+}
+
+void update_status_bar(Shared& sh) {
+  const char* cls;
+  const char* net = net_status(cls);
   Rml::Element* e = el("net");
   set_class(e, "online", !std::strcmp(cls, "online"));
   set_class(e, "busy", !std::strcmp(cls, "busy"));
@@ -2134,7 +2144,8 @@ void update_account_menu() {
   set_class("acct-avatar", "pic", V.avatar_big.ok());
   set_text("acct-name", V.account.empty() ? std::string(tr("acct.no_account")) : !V.persona.empty() ? V.persona : V.account);
   std::string sub;
-  if (!V.account.empty()) sub = V.account + "  ·  " + (acct_is_offline() ? tr("net.offline") : tr("net.online"));
+  const char* cls;
+  if (!V.account.empty()) sub = V.account + "  ·  " + net_status(cls);
   if (V.acct_page == 1) sub = tr("acct.accounts");
   set_text("acct-sub", sub);
   std::string rml;
