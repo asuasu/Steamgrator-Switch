@@ -13,7 +13,7 @@ The script does everything in a container, with no Internet access while compili
 Wine is a submodule, and the app and the proxy build without it. To get it too:
 
 ```sh
-git clone --recurse-submodules --shallow-submodules <this repository's address>
+git clone --recurse-submodules --shallow-submodules https://github.com/marcussacana/Steamgrator-Switch
 ```
 
 In a clone that does not have it yet: `git submodule update --init --depth 1`. Wine is built separately: see
