@@ -110,7 +110,7 @@ void setup_proxy(Shared& sh) {
   }
   if (proxy[0]) setenv("STEAMGRATOR_PROXY", proxy, 1);
   if (proxy[0]) sg_log(sh, "proxy: %s (%s)", proxy, from);
-  else sg_log(sh, "proxy: none configured; the search for the PC decides");
+  else sg_log(sh, "proxy: none configured; the console's internet settings and the search for the PC decide");
 }
 
 void setup_ca(Shared& sh, bool romfs) {

@@ -215,6 +215,7 @@ std::mutex g_proxy_mu;
 std::atomic<int> g_proxy_gen{0};     // bumped when the proxy changes, failed connections are worth retrying
 std::string g_proxy_configured;
 bool g_proxy_read = false;
+bool g_proxy_typed = false;          // the PC typed by the user wins over the console's proxy
 void pc_publish(Shared& sh, const PcInfo& pc, std::map<uint32_t, PcGame>* games) {
   std::lock_guard<std::mutex> l(sh.mu);
   const bool same = sh.pc.ip == pc.ip && sh.pc.lib == pc.lib && sh.pc.name == pc.name;
@@ -237,15 +238,23 @@ void use_proxy(Shared& sh, const PcInfo& pc, bool log) {
     g_proxy_configured = now ? now : "";
     g_proxy_read = true;
   }
-  const std::string use = pc_pick_proxy(g_proxy_configured, pc);
+  // proxy.txt has the last word: an empty one turns the console's proxy off here.
+  struct stat st;
+  bool login = false;
+  std::string system;
+  if (g_proxy_configured.empty() && stat(SG_DIR "/proxy.txt", &st) != 0) system = pc_system_proxy(login);
+  const std::string& configured = system.empty() ? g_proxy_configured : system;
+  const std::string use = pc_pick_proxy(g_proxy_typed && pc.http ? "" : configured, pc);
   const bool changed = use != (now ? now : "");
   if (changed) {
     if (use.empty()) unsetenv("STEAMGRATOR_PROXY");
     else setenv("STEAMGRATOR_PROXY", use.c_str(), 1);
     g_proxy_gen++;
   }
-  const std::string from = pc.ok() && use == pc.ip + ":" + std::to_string(pc.http) ? pc.how : "configured: proxy.txt or this build";
+  const std::string from = pc.ok() && use == pc.ip + ":" + std::to_string(pc.http) ? pc.how
+                           : use == system ? "the console's internet settings" : "configured: proxy.txt or this build";
   if (changed || log) sg_log(sh, "proxy in use: %s", use.empty() ? "(none: direct connection)" : (use + " (" + from + ")").c_str());
+  if ((changed || log) && login && use == system) sg_log(sh, "warning: that proxy is set to use a login, which is not supported; it may refuse");
 }
 std::string pc_saved_ip() {
   char line[64] = "";
@@ -289,6 +298,7 @@ void pc_setup(Shared& sh, bool screen = false) {
         std::lock_guard<std::mutex> l(g_proxy_mu);
         g_proxy_configured.clear();
         g_proxy_read = true;
+        g_proxy_typed = true;
       } else {
         sg_log(sh, "pc: nothing answered at %s (typed)", typed.c_str());
         set_message(sh, trf("pc.ip.none", {typed}));

@@ -21,6 +21,8 @@ bool pc_find(PcInfo& out, int ms, const std::function<bool()>& stop, const std::
 bool pc_at(PcInfo& out, const std::string& ip, int ms, const std::function<bool()>& stop);
 std::string pc_parse_ip(const std::string& typed);
 bool pc_reachable(const std::string& ip, int port, int ms);
+// host:port of the proxy in the console's internet settings, empty when off. login: it is set to ask for a user name.
+std::string pc_system_proxy(bool& login);
 std::string pc_pick_proxy(const std::string& configured, const PcInfo& pc);
 
 // Not thread-safe.
