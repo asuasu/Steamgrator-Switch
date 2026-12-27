@@ -27,10 +27,35 @@ uint64_t public_manifest(const Kv& depot) {
   const std::string gid = depot.str("manifests/public/gid", depot.str("manifests/public"));
   return std::strtoull(gid.c_str(), nullptr, 10);
 }
+// False when the depot is not for this console or has no public version.
+bool read_depot(const Kv& d, const std::string& language, DlcDepot& x) {
+  x.depot = id(d.name);
+  x.manifest = public_manifest(d);
+  x.size = std::strtoull(d.str("manifests/public/size").c_str(), nullptr, 10);
+  if (!x.depot || !x.manifest || d.find("depotfromapp")) return false;
+  const std::vector<std::string> os = split(d.str("config/oslist")), lang = split(d.str("config/language"));
+  return (os.empty() || has(os, "windows")) && (lang.empty() || has(lang, language));
+}
 void add_to_list(Kv& list, const std::string& what) {
   if (!has(split(list.value), what)) list.value += (list.value.empty() ? "" : ",") + what;
 }
 }  // namespace
+
+std::vector<DlcDepot> dlc_left_out(uint32_t game, const Kv& game_info, const Kv& state, const std::set<uint32_t>& owned,
+                                   const std::string& language) {
+  std::vector<DlcDepot> out;
+  const Kv* depots = game_info.find("depots");
+  if (!depots) return out;
+  const std::vector<std::string> off = split(state.str("UserConfig/DisabledDLC"));
+  for (const Kv& d : depots->kids) {
+    DlcDepot x;
+    x.app = game;
+    x.dlc = id(d.str("dlcappid"));
+    if (!x.dlc || !owned.count(x.dlc) || has(off, std::to_string(x.dlc)) || !read_depot(d, language, x)) continue;
+    if (!state.find("InstalledDepots/" + d.name)) out.push_back(x);
+  }
+  return out;
+}
 
 std::vector<uint32_t> dlc_candidates(const Kv& game_info, const std::set<uint32_t>& owned, const std::string& disabled) {
   std::vector<uint32_t> out;
@@ -50,17 +75,10 @@ std::vector<DlcDepot> dlc_depots(const Kv& game_info, uint32_t dlc, const Kv& dl
   if (!depots || !has(type, "dlc")) return out;   // a soundtrack installs in a folder of its own
   for (const Kv& d : depots->kids) {
     DlcDepot x;
-    x.dlc = dlc;
-    x.depot = id(d.name);
-    x.manifest = public_manifest(d);
-    if (!x.depot || !x.manifest || d.find("depotfromapp")) continue;
+    x.app = x.dlc = dlc;
+    if (!read_depot(d, language, x)) continue;
     const Kv* of_game = game_info.find("depots/" + d.name);
-    if (of_game && public_manifest(*of_game)) continue;
-    const std::vector<std::string> os = split(d.str("config/oslist")), lang = split(d.str("config/language"));
-    if (!os.empty() && !has(os, "windows")) continue;
-    if (!lang.empty() && !has(lang, language)) continue;
-    x.size = std::strtoull(d.str("manifests/public/size").c_str(), nullptr, 10);
-    out.push_back(x);
+    if (!of_game || !public_manifest(*of_game)) out.push_back(x);
   }
   return out;
 }

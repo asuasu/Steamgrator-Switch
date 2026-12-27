@@ -1141,6 +1141,7 @@ struct Worker {
     const std::string dir = app_dir(appid) + "/common/" + safe_installdir(state);
     if (!lib_app_info(*s, appid, info)) return !s->dead;
     if (!info.find("common/supported_languages/" + lang)) lang = "english";   // as the core does
+    std::vector<DlcDepot> todo = dlc_left_out(appid, info, state, s->owned_apps, lang);
     for (uint32_t dlc : dlc_candidates(info, s->owned_apps, state.str("UserConfig/DisabledDLC"))) {
       Kv dlc_info;
       if (!lib_app_info(*s, dlc, dlc_info)) {
@@ -1148,22 +1149,23 @@ struct Worker {
         sg_log(sh, "dlc %u of %u: no app info (%s); skipped", dlc, appid, sc_error(s));
         continue;
       }
-      for (const DlcDepot& d : dlc_depots(info, dlc, dlc_info, lang)) {
-        sg_log(sh, "dlc %u of %u: depot %u, %llu MB", dlc, appid, d.depot, (unsigned long long)(d.size >> 20));
-        if (!sc_depot_download(s, dlc, d.depot, d.manifest, dir.c_str(), on_progress, &p)) {
-          const std::string err = sc_error(s);
-          const bool refused = err.find("denied") != std::string::npos || err.find("GetManifestRequestCode eresult") != std::string::npos;
-          if (s->dead || !refused) return false;
-          sg_log(sh, "dlc %u of %u: %s; skipped", dlc, appid, err.c_str());   // must not keep the game from installing
-          continue;
-        }
-        dlc_record(state, d);
-        text.clear();
-        kv_write_text(state, text);
-        if (!write_whole(app_acf(appid), text)) {
-          s->err = "cannot write " + app_acf(appid);
-          return false;
-        }
+      for (const DlcDepot& d : dlc_depots(info, dlc, dlc_info, lang)) todo.push_back(d);
+    }
+    for (const DlcDepot& d : todo) {
+      sg_log(sh, "dlc %u of %u: depot %u of app %u, %llu MB", d.dlc, appid, d.depot, d.app, (unsigned long long)(d.size >> 20));
+      if (!sc_depot_download(s, d.app, d.depot, d.manifest, dir.c_str(), on_progress, &p)) {
+        const std::string err = sc_error(s);
+        const bool refused = err.find("denied") != std::string::npos || err.find("GetManifestRequestCode eresult") != std::string::npos;
+        if (s->dead || !refused) return false;
+        sg_log(sh, "dlc %u of %u: %s; skipped", d.dlc, appid, err.c_str());   // must not keep the game from installing
+        continue;
+      }
+      dlc_record(state, d);
+      text.clear();
+      kv_write_text(state, text);
+      if (!write_whole(app_acf(appid), text)) {
+        s->err = "cannot write " + app_acf(appid);
+        return false;
       }
     }
     return true;
