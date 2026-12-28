@@ -45,7 +45,8 @@ It is an optional program that does two things:
 
 The PC and the console must be on the same network.
 
-1. On the PC, double-click `steamgrator-proxy.exe`. There is nothing to install.
+1. Download `Steamgrator-Proxy-<version>.zip` from the [releases](https://github.com/marcussacana/Steamgrator-Switch/releases),
+   unzip it on the PC and double-click `steamgrator-proxy.exe`. There is nothing to install.
 2. Windows asks whether the program may use the network: tick **Private networks** and click **Allow**.
 3. Open Steamgrator on the console. It finds the PC by itself.
 4. Keep the window open while you use the console. To stop, close it.

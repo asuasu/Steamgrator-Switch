@@ -27,7 +27,7 @@ def used_keys():
         text = f.read_text(encoding="utf-8")
         keys |= set(re.findall(r'\btrf?\(\s*"([a-z][A-Za-z0-9_.]+)"', text))
         # keys passed through a variable
-        keys |= set(re.findall(r'"((?:val|lender_pos|opt\.[A-Za-z0-9_]+\.v|msg|launch|row|hint|meta|filter\.ram|filter\.type|upd|acct)\.[A-Za-z0-9_.]+)"', text))
+        keys |= set(re.findall(r'"((?:val|lender_pos|opt\.[A-Za-z0-9_]+\.v|msg|launch|row|hint|meta|filter\.ram|filter\.type|order|upd|acct)\.[A-Za-z0-9_.]+)"', text))
         if f.name == "ui.cpp":
             m = re.search(r"kFexOpts = \{(.*?)\n\};", text, re.S)
             for k in re.findall(r'^    \{"([A-Za-z0-9_]+)",', m.group(1), re.M):

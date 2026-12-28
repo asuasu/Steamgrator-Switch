@@ -42,7 +42,7 @@
         <div id="sel-line"><div id="sel-left"><span id="sel-name"></span><span id="sel-meta"></span></div><span id="sel-count"></span></div>
         <div id="filter">
             <div id="filter-title" data-i18n="filter.title"></div>
-            <div id="filter-rows" data-rows="9"></div>
+            <div id="filter-rows" data-rows="10"></div>
             <div id="filter-more"></div>
         </div>
     </div>

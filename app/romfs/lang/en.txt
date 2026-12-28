@@ -51,8 +51,13 @@ group.all.empty=No games in this account's library.
 group.downloads=Downloads
 group.downloads.empty=No downloads queued or interrupted.
 
-# Library filters (ZR)
-filter.title=Filters
+# Library view: which games, order and filters (ZR)
+filter.title=View
+filter.section.show=SHOW
+filter.section.order=ORDER
+order.name=Name: A to Z
+order.name_desc=Name: Z to A
+order.size=Size on the SD card
 filter.section.type=TYPE
 filter.type.games=Games
 filter.type.software=Software
@@ -69,8 +74,7 @@ filter.clear_none=No filters ticked
 filter.count={1} filters
 filter.more={1} more below
 filter.none=No games match these filters.
-hint.filters=Filters
-hint.filters_n=Filters: {1}
+hint.view=View
 hint.filter_toggle=Tick
 hint.filter_clear=Clear
 hint.filter_close=Close
@@ -127,7 +131,6 @@ err.save_failed=Could not save to {1}.
 hint.new_qr=New QR
 hint.exit=Exit
 hint.details=Details
-hint.group=Group
 hint.search=Search
 hint.settings=Settings
 hint.dequeue=Remove from queue

@@ -50,8 +50,13 @@ group.all.empty=Nenhum jogo na biblioteca desta conta.
 group.downloads=Downloads
 group.downloads.empty=Nenhum download na fila nem interrompido.
 
-# Library filters (ZR)
-filter.title=Filtros
+# Library view: which games, order and filters (ZR)
+filter.title=Exibir
+filter.section.show=MOSTRAR
+filter.section.order=ORDEM
+order.name=Nome: A a Z
+order.name_desc=Nome: Z a A
+order.size=Tamanho no cartão SD
 filter.section.type=TIPO
 filter.type.games=Jogos
 filter.type.software=Softwares
@@ -68,8 +73,7 @@ filter.clear_none=Nenhum filtro marcado
 filter.count={1} filtros
 filter.more=Mais {1} abaixo
 filter.none=Nenhum jogo com estes filtros.
-hint.filters=Filtros
-hint.filters_n=Filtros: {1}
+hint.view=Exibir
 hint.filter_toggle=Marcar
 hint.filter_clear=Limpar
 hint.filter_close=Fechar
@@ -126,7 +130,6 @@ err.save_failed=Não foi possível salvar em {1}.
 hint.new_qr=Novo QR
 hint.exit=Sair
 hint.details=Detalhes
-hint.group=Grupo
 hint.search=Pesquisar
 hint.settings=Configurações
 hint.dequeue=Tirar da fila

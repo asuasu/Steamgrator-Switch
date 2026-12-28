@@ -77,6 +77,7 @@ span { display: inline; }
 .badge { position: absolute; left: 6px; top: 6px; padding: 2px 8px; border-radius: 4px;
          background-color: #1fd17a; color: #10241a; font-size: 13px; }
 .badge.ram { top: auto; bottom: 6px; background-color: #e0a030; color: #241a08; }
+.badge.size { left: auto; right: 6px; top: auto; bottom: 6px; background-color: #262626; color: #ffffff; }
 .ring { position: absolute; left: -8px; top: -8px; width: 168px; height: 248px; border: 4px #00c3e3;
         border-radius: 6px; display: none; }
 .card.sel .ring { display: block; }
@@ -96,6 +97,8 @@ span { display: inline; }
 .check { display: inline-block; width: 18px; height: 18px; margin-right: 12px; border: 2px #9a9a9a; border-radius: 4px;
          vertical-align: middle; }
 .tick { display: none; width: 10px; height: 10px; margin: 4px; border-radius: 2px; background-color: #1fd17a; }
+.filter-row.radio .check { border-radius: 11px; }
+.filter-row.radio .tick { border-radius: 5px; }
 .filter-row.on .check { border: 2px #1fd17a; }
 .filter-row.on .tick { display: block; }
 .filter-row.sel .check { border: 2px #10241a; }

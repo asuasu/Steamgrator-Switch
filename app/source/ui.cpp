@@ -257,6 +257,7 @@ struct View {
 
   int group = 0;
   std::string group_name = "installed";
+  std::string order;   // empty: not read yet
   std::map<uint32_t, StoreInfo> store;
   std::vector<UserCollection> collections;
   int seen_collections_gen = -1;
@@ -1489,12 +1490,26 @@ struct Group { GroupKind kind; std::string id, name, empty; };
 std::vector<Group> g_groups;
 
 struct FilterRow {
-  enum Kind { Clear, Header, Tag } kind;
+  enum Kind { Clear, Header, Tag, Group, Order } kind;
   char section = 0;
   std::string id, label;
   int count = 0;
 };
 std::vector<FilterRow> g_filter_rows;
+
+struct OrderDef { const char* id; const char* key; };
+const OrderDef kOrders[] = {{"name", "order.name"}, {"name_desc", "order.name_desc"}, {"size", "order.size"}};
+bool order_fits(const std::string& id) {
+  const GroupKind g = g_groups[size_t(V.group)].kind;   // downloads keep the queue's order
+  return g != GroupKind::Downloads && (id != "size" || g == GroupKind::Installed);
+}
+// The saved one, or by name where it doesn't fit.
+std::string order_now() {
+  if (V.order.empty()) V.order = setting("library_order");
+  for (const OrderDef& o : kOrders)
+    if (V.order == o.id && order_fits(V.order)) return V.order;
+  return "name";
+}
 // The console has about 9 GB for the game, so 8 is what fits.
 struct RamTag { const char* id; const char* key; int max_mb; };
 const RamTag kRamTags[] = {
@@ -1598,7 +1613,6 @@ bool matches(const AppEntry& a);
 // Unticks tags that no longer exist, like genres in the old language.
 void build_filter_rows() {
   g_filter_rows.clear();
-  g_filter_rows.push_back({FilterRow::Clear, 0, "", "", 0});
   std::vector<const AppEntry*> scope;
   for (const AppEntry& a : V.all)
     if (in_group(g_groups[size_t(V.group)], a) && matches(a)) scope.push_back(&a);
@@ -1607,6 +1621,15 @@ void build_filter_rows() {
     for (const AppEntry* a : scope) n += has_tag(id, *a);
     return n;
   };
+  g_filter_rows.push_back({FilterRow::Header, 0, "", tr("filter.section.show"), 0});
+  for (const Group& g : g_groups)
+    g_filter_rows.push_back({FilterRow::Group, 0, g.id, g.name, int(std::count_if(V.all.begin(), V.all.end(), [&](const AppEntry& a) {
+                               return in_group(g, a) && matches(a) && passes_filters(a);
+                             }))});
+  if (order_fits("name")) g_filter_rows.push_back({FilterRow::Header, 0, "", tr("filter.section.order"), 0});
+  for (const OrderDef& o : kOrders)
+    if (order_fits(o.id)) g_filter_rows.push_back({FilterRow::Order, 0, o.id, tr(o.key), 0});
+  g_filter_rows.push_back({FilterRow::Clear, 0, "", "", 0});
   g_filter_rows.push_back({FilterRow::Header, 't', "", tr("filter.section.type"), 0});
   for (const TypeTag& t : kTypeTags) g_filter_rows.push_back({FilterRow::Tag, 't', t.id, tr(t.key), count(t.id)});
   g_filter_rows.push_back({FilterRow::Header, 'r', "", tr("filter.section.ram"), 0});
@@ -1674,6 +1697,9 @@ void apply_group() {
     };
     std::stable_sort(V.apps.begin(), V.apps.end(), [&](const AppEntry& x, const AppEntry& y) { return key(x) < key(y); });
   }
+  const std::string order = order_now();   // V.all is sorted by name
+  if (order == "name_desc") std::reverse(V.apps.begin(), V.apps.end());
+  if (order == "size") std::stable_sort(V.apps.begin(), V.apps.end(), [](const AppEntry& x, const AppEntry& y) { return x.size > y.size; });
   V.grid_sig.clear();
   V.sel = 0;
   V.top_row = 0;
@@ -2123,6 +2149,7 @@ std::string card_rml(const AppEntry& a) {
       if (a.installed && g_groups[size_t(V.group)].kind != GroupKind::Installed) s += "<div class=\"badge\">" + esc(tr("badge.installed")) + "</div>";
   }
   if (int mb = over_ram_mb(a.appid)) s += "<div class=\"badge ram\">" + esc(trf("badge.ram", {ram_text(mb)})) + "</div>";
+  if (a.size && order_now() == "size") s += "<div class=\"badge size\">" + esc(a.size >> 30 ? std::to_string((a.size + (1u << 29)) >> 30) + " GB" : fmt_size(a.size)) + "</div>";
   s += "<div class=\"ring\"></div></div>";
   return s;
 }
@@ -2165,12 +2192,14 @@ void update_filter_panel() {
       rml += "<div class=\"" + cls + "\"><span class=\"check\"></span><span class=\"label\">" + esc(label) + "</span></div>";
       continue;
     }
-    const bool on = filter_on(r.id);
+    const bool order = r.kind == FilterRow::Order, radio = order || r.kind == FilterRow::Group;
+    const bool on = order ? r.id == order_now() : radio ? r.id == V.group_name : filter_on(r.id);
+    if (radio) cls += " radio";
     if (on) cls += " on";
-    if (!r.count && !on) cls += " off";
+    if (!r.count && !on && !order) cls += " off";
     // No glyph, the console's font might lack it.
     rml += "<div class=\"" + cls + "\"><span class=\"check\"><span class=\"tick\"></span></span><span class=\"label\">" +
-           esc(r.label) + "</span><span class=\"count\">" + std::to_string(r.count) + "</span></div>";
+           esc(r.label) + "</span><span class=\"count\">" + (order ? "" : std::to_string(r.count)) + "</span></div>";
   }
   set_rml("filter-rows", rml);
   set_text("filter-more", V.filter_top + shown < n ? trf("filter.more", {std::to_string(n - V.filter_top - shown)}) : "");
@@ -2571,6 +2600,12 @@ void filter_move(int d) {
   V.dirty = true;
 }
 
+void set_group(int i) {
+  V.group = i;
+  V.group_name = g_groups[size_t(i)].id;
+  apply_group();
+}
+
 void filter_activate(int i) {
   if (i < 0 || i >= int(g_filter_rows.size())) return;
   const FilterRow& r = g_filter_rows[size_t(i)];
@@ -2581,6 +2616,13 @@ void filter_activate(int i) {
     auto it = std::find(V.filters.begin(), V.filters.end(), r.id);
     if (it != V.filters.end()) V.filters.erase(it);
     else V.filters.push_back(r.id);
+  } else if (r.kind == FilterRow::Group) {
+    for (size_t k = 0; k < g_groups.size(); k++)
+      if (g_groups[k].id == r.id) return set_group(int(k));
+  } else if (r.kind == FilterRow::Order) {
+    V.order = r.id;
+    V.sel_appid = 0;   // show the start of the new order
+    if (!set_setting("library_order", V.order)) toast_error(trf("err.save_failed", {SG_SETTINGS_FILE}));
   } else {
     return;
   }
@@ -3291,8 +3333,7 @@ void update_hints(Screen s) {
             hint(Key::B, tr("hint.filter_close")) + hint(Key::Plus, tr("hint.exit"));
         break;
       }
-      h = hint(Key::A, tr("hint.details")) + hint(Key::ZL, tr("hint.account"), true) + hint(Key::LR, tr("hint.group"), true) +
-          hint(Key::ZR, V.filters.empty() ? std::string(tr("hint.filters")) : trf("hint.filters_n", {std::to_string(V.filters.size())}), true) +
+      h = hint(Key::A, tr("hint.details")) + hint(Key::ZL, tr("hint.account"), true) + hint(Key::ZR, tr("hint.view"), true) +
           hint(Key::Y, tr("hint.search")) + hint(Key::Minus, tr("hint.settings"));
       if (!V.apps.empty()) {
         int st = dl_state(V.apps[size_t(V.sel)].appid);
@@ -3530,16 +3571,14 @@ void ui_input(Shared& sh, uint32_t down, uint32_t rep) {
       if (down & kBtnZR) {
         build_filter_rows();
         V.filter_open = true;
-        V.filter_sel = V.filters.empty() && g_filter_rows.size() > 2 ? 2 : 0;
+        V.filter_sel = 1 + V.group;   // under the first header
         V.filter_top = 0;
         V.dirty = true;
         break;
       }
       if (down & (kBtnL | kBtnR)) {
         const int n = int(g_groups.size());
-        V.group = (V.group + ((down & kBtnR) ? 1 : n - 1)) % n;
-        V.group_name = g_groups[size_t(V.group)].id;
-        apply_group();
+        set_group((V.group + ((down & kBtnR) ? 1 : n - 1)) % n);
       }
       if (down & kBtnY) V.search_req = true;
       if (down & kBtnMinus) {

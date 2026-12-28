@@ -19,6 +19,7 @@ const Option kOptions[] = {
     {"offline", "0", "1 = start in Offline Mode", SG "/offline.txt"},
     {"cloud_sync", "1", "1 = keep saves equal to the ones in Steam Cloud, 0 = off", SG "/cloud_sync.txt"},
     {"ram_warning", "4", "flag games that ask for more RAM than this, in GB: 4, 6 or 8, 0 = off", SG "/ram_warn.txt"},
+    {"library_order", "name", "order of the library: name, name_desc or size (installed games, largest first)", ""},
     {"language", "auto", "auto = the console's language, or en, pt-BR, es, ja", SG "/language.txt"},
     {"session_plugin", "ask", "kaiHEN plugin that keeps the Steam session open: 1 = install, 0 = remove, ask = the app asks", SG "/session_plugin.txt"},
     {"pc_ip", "", "last address of the PC running Steamgrator Proxy", SG "/pc_ip.txt"},

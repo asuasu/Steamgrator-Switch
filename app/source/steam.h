@@ -18,6 +18,7 @@ struct AppEntry {
   std::string name, type;
   bool installed = false;
   bool remote = false;
+  uint64_t size = 0;   // on the SD card, 0 when not there
 };
 
 // Failed may be retried, Missing is final.

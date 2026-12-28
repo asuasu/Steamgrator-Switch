@@ -50,8 +50,13 @@ group.all.empty=このアカウントのライブラリにゲームがありま�
 group.downloads=ダウンロード
 group.downloads.empty=待機中・中断中のダウンロードはありません。
 
-# Library filters (ZR)
-filter.title=フィルター
+# Library view: which games, order and filters (ZR)
+filter.title=表示
+filter.section.show=表示するゲーム
+filter.section.order=並べ替え
+order.name=名前順
+order.name_desc=名前の逆順
+order.size=SD カードの使用量
 filter.section.type=種類
 filter.type.games=ゲーム
 filter.type.software=ソフトウェア
@@ -68,8 +73,7 @@ filter.clear_none=フィルターなし
 filter.count=フィルター {1} 件
 filter.more=下にあと {1} 件
 filter.none=条件に合うゲームはありません。
-hint.filters=フィルター
-hint.filters_n=フィルター: {1}
+hint.view=表示
 hint.filter_toggle=選択
 hint.filter_clear=解除
 hint.filter_close=閉じる
@@ -126,7 +130,6 @@ err.save_failed={1} に保存できませんでした。
 hint.new_qr=新しい QR
 hint.exit=終了
 hint.details=詳細
-hint.group=グループ
 hint.search=検索
 hint.settings=設定
 hint.dequeue=待機から外す

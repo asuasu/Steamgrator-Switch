@@ -193,6 +193,9 @@ bool remote_entry(uint32_t appid) {
 void fill_installed(AppEntry& e) {
   e.installed = installed(e.appid);
   e.remote = e.installed && remote_entry(e.appid);
+  char v[24] = {};
+  const bool here = e.installed && !e.remote && sc_acf_get(app_dir(e.appid).c_str(), e.appid, "SizeOnDisk", v, sizeof v) > 0;
+  e.size = here ? std::strtoull(v, nullptr, 10) : 0;
 }
 
 // Runs before the other threads start, they need the proxy.
