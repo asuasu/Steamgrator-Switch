@@ -51,7 +51,7 @@ bool from_cache(uint64_t steamid, uint32_t appid, AchList& l) {
   return true;
 }
 
-// Leave files with unsent changes alone, and files in a language forced for the game: its notifications use them.
+// Leave files with unsent changes alone, and the ones in a language forced for the game.
 void save_cache(Shared& sh, uint64_t steamid, const UserStats& u, bool had, bool has_pending, const std::string& lang) {
   if (has_pending) return;
   const std::string forced = i18n_game_forced(u.appid);
@@ -94,7 +94,7 @@ AchIconState load_icon(Shared& sh, KeepAlive& assets, KeepAlive& cdn, bool onlin
       sg_log(sh, "achievements %u: icon %s: %s", appid, icon.c_str(), status < 0 ? err.c_str() : ("HTTP " + std::to_string(status)).c_str());
     return status == 404 || status == 403 ? AchIconState::Missing : AchIconState::Failed;
   }
-  // The name is no longer the content's SHA-1 in games from about 2025 on. TLS vouches for the picture.
+  // In newer games the name is not the content's SHA-1.
   Pixels full;
   std::string sgi;
   if (image_decode(body.data(), body.size(), kMaxIconSource, full)) sgi = ach_sgi_make(full);

@@ -20,6 +20,7 @@ The full texts are in `licenses/`. Whoever distributes the binaries must send th
 | bzip2 | BSD-style | `bzip2.txt` |
 | OunceVK (Mesa: NVK and Zink) | MIT, with parts under other licenses | `ouncevk.md`, `ouncevk-mesa.rst` |
 | libounce and libnx | ISC | `libounce.txt`, `libnx.txt` |
+| libkaihen | ISC | `libkaihen.txt` |
 | mimalloc | MIT | `mimalloc.txt` |
 | Mozilla's certificates (`cacert.pem`) | MPL 2.0 | https://www.mozilla.org/MPL/2.0/ |
 

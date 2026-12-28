@@ -1,4 +1,4 @@
-// Only what the Steam CM messages need.
+// Minimal protobuf wire codec: only what the Steam CM messages we use need.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -18,6 +18,7 @@ struct Writer {
   void msg(uint32_t f, const Writer& w) { bytes(f, w.b.data(), w.b.size()); }
 };
 
+// Iterates fields of a message; unknown fields are simply skipped by the caller.
 struct Reader {
   const uint8_t* p; const uint8_t* e;
   uint32_t field = 0, wt = 0; uint64_t v = 0; const uint8_t* data = nullptr; size_t len = 0;
@@ -27,7 +28,7 @@ struct Reader {
     for (int s = 0; p < e && s < 64; s += 7) { uint8_t c = *p++; o |= uint64_t(c & 0x7f) << s; if (!(c & 0x80)) return true; }
     return false;
   }
-  // false at the end or on malformed input
+  // false at end or on malformed input
   bool next() {
     uint64_t t;
     if (p >= e || !varint(t)) return false;

@@ -14,7 +14,7 @@ enum : uint32_t {
   kBtnZL = 1u << 13,
 };
 
-// The renderer must outlive ui_shutdown. After that, ui_init can run again with another one.
+// The renderer must outlive ui_shutdown. After that ui_init can run again with another one.
 bool ui_init(int width, int height, UiRenderer* renderer, void (*log)(const char* line));
 
 void ui_input(Shared& sh, uint32_t down, uint32_t repeat);
@@ -52,6 +52,15 @@ std::string ui_launch_args(uint32_t appid);
 std::string ui_launch_exe(uint32_t appid);
 // "" when it uses the global ones.
 std::string ui_game_settings(uint32_t appid);
+// The first time a game opens, looks in its executables for the signatures of the modules it has off. start once, then
+// every frame: 1 = wait, 0 = go on, -1 = the popup asks and launches again.
+int ui_recommend_modules(Shared& sh, uint32_t appid, bool start);
+// Installs the modules the game lacks. start once, then every frame: 1 = wait, 0 = go on, -1 = don't launch,
+// error is empty if the player cancelled.
+int ui_prepare_modules(uint32_t appid, bool start, std::string& error);
+void ui_cancel_modules();
+// Lines for launch.env.
+std::string ui_modules_env(uint32_t appid);
 // appid 0 means every game.
 bool ui_take_args(uint32_t& appid, std::string& current);
 void ui_set_args(uint32_t appid, const std::string& text);

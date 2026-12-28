@@ -1,5 +1,4 @@
-// The UI thread only draws and posts requests. Steam, network and SD work belong to the worker (steam.cpp).
-// There is no text console because it would hold the window. It only opens to report a UI that can't start.
+// The UI thread only draws and asks. Steam, network and SD work is in steam.cpp.
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -9,11 +8,17 @@
 #include <string>
 #include <sys/stat.h>
 #include <switch.h>
+#include "drm_files.h"
+#include "modules.h"
+#include "repo_ini.h"
 #include "rml_cpu.h"
 #include "rml_gles.h"
 #include "i18n.h"
+#include "session.h"
+#include "settings.h"
 #include "steam.h"
 #include "steamcore.h"
+#include "cm.h"
 #include "ui.h"
 #include "update.h"
 
@@ -35,8 +40,8 @@ void export_entry(void*) {
 Shared* g_sh;
 void ui_log(const char* line) { sg_log(*g_sh, "%s", line); }
 
-// Only one producer can use the window, so EGL is released before the framebuffer opens.
-// A driver fault can't be caught. The marker survives the crash and sends the next start to the CPU renderer.
+// Only one can use the window, so EGL goes before the framebuffer opens. After a driver crash the marker
+// makes the next start use the CPU.
 #define SG_GPU_MARKER SG_DIR "/gpu_init.txt"
 struct Display {
   GlesRenderer gpu;
@@ -125,7 +130,7 @@ void setup_ca(Shared& sh, bool romfs) {
 }
 
 void setup_sockets(Shared& sh) {
-  // The downloader opens up to 32 connections, the default 3 sessions are not enough.
+  // 32 connections need more than the default 3 sessions.
   SocketInitConfig cfg = *socketGetDefaultInitConfig();
   cfg.num_bsd_sessions = 8;
   Result rc = socketInitialize(&cfg);
@@ -155,7 +160,7 @@ uint32_t map_buttons(u64 b) {
   return r;
 }
 
-// Sampled on its own thread because slow CPU frames were missing quick taps.
+// Own thread, slow frames were missing quick taps.
 struct InputEvent { u64 down, rep; int touch, x, y; };
 struct Input {
   std::mutex mu;
@@ -229,9 +234,10 @@ bool prepare_launch(Shared& sh, uint32_t appid, const char* self, std::string& a
   };
   struct stat st;
   if (!envHasNextLoad()) return fail(tr("launch.no_nextload"));
-  if (update_running()) return fail(tr("launch.updating"));   // Wine's files may be half replaced
+  if (update_running() && !modules_running()) return fail(tr("launch.updating"));   // Wine's files may be half replaced
   const char* wine = stat(SG_WINE_NRO, &st) == 0 ? SG_WINE_NRO : SG_WINE_NRO_OLD;
   if (stat(wine, &st) != 0) return fail(trf("launch.no_wine", {SG_WINE_NRO}));
+  if (drm_files_missing(SG_WINE_STEAM_DIR)) sg_log(sh, "play %u: the files for Steam's DRM are missing, some games will not start", appid);
   char steamapps[96], dir[512] = {}, exe[512] = {}, extra[1024] = {};
   std::snprintf(steamapps, sizeof steamapps, SG_LIBRARY_DIR "/%u", appid);
   sc_acf_get(steamapps, appid, "installdir", dir, sizeof dir);
@@ -273,6 +279,11 @@ bool prepare_launch(Shared& sh, uint32_t appid, const char* self, std::string& a
     {
       std::lock_guard<std::mutex> l(sh.mu);
       offline = offline || sh.offline;
+    }
+    // The game could not log on either. Offline it still has its licenses.
+    if (const int wait = offline || sh.shared_logon ? 0 : logon_wait_s(); wait > 0 && sc_offline_owns(account, steamid, appid) > 0) {
+      sg_log(sh, "sign-ins are paused for %d s: the game starts offline", wait);
+      offline = true;
     }
     if (offline) {
       int r = sc_offline_owns(account, steamid, appid);
@@ -316,7 +327,7 @@ bool prepare_launch(Shared& sh, uint32_t appid, const char* self, std::string& a
                  appid, appid, win_user.c_str(), account, token);
     const char* proxy = std::getenv("STEAMGRATOR_PROXY");
     if (proxy && proxy[0]) std::fprintf(e, "STEAMGRATOR_PROXY=%s\n", proxy);
-    std::fprintf(e, "STEAMGRATOR_OFFLINE_DIR=Z:\\steamgrator\\offline\n");
+    std::fprintf(e, "STEAMGRATOR_OFFLINE_DIR=Z:\\steamgrator\\offline\nSTEAMGRATOR_DAEMON_INFO=Z:\\steamgrator\\daemon.txt\n");
     if (offline) std::fprintf(e, "STEAMGRATOR_OFFLINE=1\n");
     if (!sg_cloud_sync()) std::fprintf(e, "STEAMGRATOR_CLOUD=0\n");
     std::fprintf(e, "STEAMGRATOR_CLOUD_CONFLICT=skip\n");                     // this app asks the user, not the game
@@ -324,6 +335,7 @@ bool prepare_launch(Shared& sh, uint32_t appid, const char* self, std::string& a
     if (locale != "off") std::fprintf(e, "LANG=%s\nLC_ALL=%s\n", locale.c_str(), locale.c_str());
     const std::string own = ui_game_settings(appid);
     if (!own.empty()) std::fprintf(e, "SG_GAME_SETTINGS=%s\n", own.c_str());
+    std::fputs(ui_modules_env(appid).c_str(), e);
     std::string name = ui_export_splash(appid, SG_DIR "/wine/splash.bin");
     for (char& c : name)
       if (c == '\n' || c == '\r') c = ' ';
@@ -333,6 +345,7 @@ bool prepare_launch(Shared& sh, uint32_t appid, const char* self, std::string& a
     std::fprintf(e, "SG_SPLASH_TITLE=%s\nSG_SPLASH_NAME=%s\n", tr("launch.starting"), name.c_str());
     std::fclose(e);
   }
+  std::remove(SG_WINE_EXITED);
   if (FILE* f = std::fopen(SG_WINE_RETURN, "wb")) {
     std::fprintf(f, "%s\n", self && *self ? self : "sdmc:/switch/steamgrator.nro");
     std::fclose(f);
@@ -345,7 +358,7 @@ bool prepare_launch(Shared& sh, uint32_t appid, const char* self, std::string& a
   return true;
 }
 
-// The framebuffer must be closed first, it can't coexist with the console.
+// Close the framebuffer first, it can't coexist with the console.
 void fatal_screen(PadState& pad, const char* what) {
   consoleInit(nullptr);
   std::printf("\n  Steamgrator: %s\n\n  %s\n\n  %s\n", what, trf("fatal.details", {SG_DIR "/app.log"}).c_str(), tr("fatal.exit"));
@@ -390,7 +403,8 @@ int main(int argc, char** argv) {
   setup_ca(sh, romfs);
   mkdir(SG_OFFLINE_DIR, 0777);
   setenv("STEAMGRATOR_OFFLINE_DIR", SG_OFFLINE_DIR, 1);
-  sg_log(sh, "offline mode: %s (%s)", sg_offline_mode() ? "on" : "off", SG_OFFLINE_FILE);
+  if (const std::string m = session_plugin_init(); !m.empty()) sg_log(sh, "%s", m.c_str());
+  sg_log(sh, "offline mode: %s (%s)", sg_offline_mode() ? "on" : "off", SG_SETTINGS_FILE);
 
   static Display disp;   // too large for the stack
   if (!open_gpu(sh, disp) && !open_cpu(sh, disp)) {
@@ -409,7 +423,7 @@ int main(int argc, char** argv) {
   if (!sg_offline_mode()) sh.hold_login = ui_start_update();
   Result rc = 0;
   Thread worker;
-  // Lower priority than the UI thread (0x2C), equal priorities on one core starve each other.
+  // Lower priority than the UI thread, equal ones starve each other.
   rc = threadCreate(&worker, worker_entry, &sh, nullptr, 0x100000, 0x3B, -2);
   if (R_SUCCEEDED(rc)) rc = threadStart(&worker);
   if (R_FAILED(rc)) {
@@ -424,7 +438,7 @@ int main(int argc, char** argv) {
 
   static Input input;   // outlives the input thread
   Thread input_thread;
-  // Higher priority than the UI thread, so it samples while a frame renders.
+  // Above the UI thread, to read the buttons while a frame renders.
   bool input_ok = R_SUCCEEDED(threadCreate(&input_thread, input_entry, &input, nullptr, 0x10000, 0x2B, -2)) &&
                   R_SUCCEEDED(threadStart(&input_thread));
   if (!input_ok) sg_log(sh, "input thread failed; reading the controller per frame");
@@ -432,6 +446,7 @@ int main(int argc, char** argv) {
   bool restart = false;
   uint32_t starting = 0;
   int starting_frames = 0;
+  bool scan_asked = false, modules_asked = false;
   u64 starting_t0 = 0, prepared_t = 0;
   Thread export_thread;
   bool export_ok = false;
@@ -453,6 +468,7 @@ int main(int argc, char** argv) {
     bool leave = false;
     for (const InputEvent& e : events) {
       if (!e.touch) {
+        if (starting && launch_args.empty() && (map_buttons(e.down) & kBtnB)) ui_cancel_modules();
         ui_input(sh, map_buttons(e.down), map_buttons(e.rep));
         continue;
       }
@@ -481,11 +497,7 @@ int main(int argc, char** argv) {
     if (ui_take_pc_ip()) {
       SwkbdConfig kbd;
       char out[64] = {}, last[64] = {};
-      if (FILE* f = std::fopen(SG_PC_IP_FILE, "r")) {
-        if (!std::fgets(last, sizeof last, f)) last[0] = 0;
-        std::fclose(f);
-        last[std::strcspn(last, "\r\n")] = 0;
-      }
+      std::snprintf(last, sizeof last, "%s", setting("pc_ip").c_str());
       Result rc = swkbdCreate(&kbd, 0);
       if (R_SUCCEEDED(rc)) {
         swkbdConfigMakePresetDefault(&kbd);
@@ -533,6 +545,7 @@ int main(int argc, char** argv) {
     if (uint32_t play = ui_take_launch(); play && !starting) {
       ui_set_starting(starting = play);
       starting_frames = 0;
+      scan_asked = modules_asked = false;
       starting_t0 = armGetSystemTick();
       // Skipped offline and while downloading, the next launch compares them.
       const bool skip = ui_take_play_unsynced();
@@ -588,6 +601,28 @@ int main(int argc, char** argv) {
       } else if (sh.save_check_state == Shared::kSaveGo) {
         sh.save_check_state = Shared::kSaveIdle;
         ui_set_starting_title(tr("launch.starting"));
+      }
+    }
+    if (starting && launch_args.empty() && starting_frames >= 2 && !modules_asked) {
+      const int found = ui_recommend_modules(sh, starting, !scan_asked);
+      scan_asked = true;
+      if (found > 0) starting_frames = 1;
+      else if (found < 0) ui_set_starting(starting = 0);
+    }
+    if (starting && launch_args.empty() && starting_frames >= 2) {
+      std::string error;
+      const int modules = ui_prepare_modules(starting, !modules_asked, error);
+      modules_asked = true;
+      if (modules > 0) {
+        starting_frames = 1;
+      } else if (modules < 0) {
+        if (!error.empty()) {
+          std::lock_guard<std::mutex> l(sh.mu);
+          sh.message = error;
+          sh.message_error = true;
+          sh.gen++;
+        }
+        ui_set_starting(starting = 0);
       }
     }
     if (starting && launch_args.empty() && starting_frames >= 2) {
@@ -685,6 +720,7 @@ int main(int argc, char** argv) {
   threadWaitForExit(&worker);
   threadClose(&worker);
   update_shutdown();
+  repo_inis_shutdown();
   ui_shutdown();
   close_display(disp);
   socketExit();

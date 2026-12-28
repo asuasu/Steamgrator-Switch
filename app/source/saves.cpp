@@ -62,7 +62,7 @@ SaveSync::Result SaveSync::run(sc_session& s, uint64_t steamid, uint32_t appid, 
 
   auto stop = [&] {
     beat();
-    return sh.quit || sh.leave;
+    return sh.quit || sh.leave || sh.save_leaving_stop;
   };
   AutoCloudResult r;
   std::string err;
@@ -102,6 +102,34 @@ void SaveSync::report(Result r, uint32_t appid) {
   sh.gen++;
 }
 
+void SaveSync::after_game(sc_session& s, uint64_t steamid, const std::function<void()>& beat) {
+  unsigned appid = 0;
+  if (FILE* f = std::fopen(SG_WINE_EXITED, "rb")) {
+    if (std::fscanf(f, "%u", &appid) != 1) appid = 0;
+    std::fclose(f);
+  }
+  if (!appid || last_player(appid) != steamid) return;
+  sg_log(sh, "saves %u: the game ended; syncing", appid);
+  sh.save_leaving_stop = false;
+  {
+    std::lock_guard<std::mutex> l(sh.mu);
+    sh.save_leaving = appid;
+    sh.gen++;
+  }
+  const Result r = run(s, steamid, appid, kAutoCloudAsk, beat);
+  const bool cancelled = sh.save_leaving_stop.exchange(false) && r != Result::Ok && r != Result::Conflict;
+  // Otherwise the next time the app opens tries again.
+  if (cancelled || r == Result::Ok || r == Result::Conflict) std::remove(SG_WINE_EXITED);
+  if (!cancelled) report(r, appid);
+  std::lock_guard<std::mutex> l(sh.mu);
+  sh.save_leaving = 0;
+  if (cancelled) {
+    sh.message = tr("msg.saves_cancelled");
+    sh.message_error = false;
+  }
+  sh.gen++;
+}
+
 void SaveSync::step(sc_session& s, uint64_t steamid, const std::function<void()>& beat) {
   if (!sg_cloud_sync()) {
     std::lock_guard<std::mutex> l(sh.mu);
@@ -110,6 +138,10 @@ void SaveSync::step(sc_session& s, uint64_t steamid, const std::function<void()>
     sh.save_answers.clear();
     if (sh.save_check_state == Shared::kSaveWaiting) sh.save_check_state = Shared::kSaveGo;
     return;
+  }
+  if (!after_game_done) {
+    after_game_done = true;
+    after_game(s, steamid, beat);
   }
   uint32_t check = 0;
   SaveAnswer answer;

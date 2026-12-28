@@ -1,5 +1,5 @@
-// Tables on the SD override the ones in romfs, and a new <code>.txt there adds a language.
-// A game can be forced to another one in wine/games/<appid>.lang.txt.
+// Tables on the SD win over the ones in romfs, and a new <code>.txt there adds a language.
+// wine/games/<appid>.lang.txt changes it for one game.
 #pragma once
 #include <cstdint>
 #include <initializer_list>

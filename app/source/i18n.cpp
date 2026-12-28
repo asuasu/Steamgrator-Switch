@@ -1,4 +1,5 @@
 #include "i18n.h"
+#include "settings.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
@@ -10,6 +11,7 @@
 #include <set>
 #include <sys/stat.h>
 #include "steam.h"
+#include "steamcore.h"
 #ifdef __SWITCH__
 #include <switch.h>
 #endif
@@ -50,8 +52,6 @@ const std::vector<Language> kLanguages = {
 };
 constexpr int kEnglish = 1;
 
-const char* const kChoiceFile = SG_DIR "/language.txt";
-
 using Table = std::map<std::string, std::string>;
 // Never freed, so pointers from tr() stay valid when another thread switches the language.
 struct Chain { std::vector<const Table*> tables; char decimal = '.'; };
@@ -64,7 +64,7 @@ int g_choice = -1, g_system = kEnglish;
 std::atomic<int> g_active{kEnglish};
 void (*g_log)(const char*) = nullptr;
 std::set<std::string> g_missing;
-// Callers may hold the lock the app's log takes, so these can't log directly. Needs g_mu.
+// Can't log here, the caller may hold the log's lock. Needs g_mu.
 std::vector<std::string> g_pending;
 
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -276,13 +276,8 @@ void i18n_init(void (*log)(const char* line)) {
   std::string what;
   g_system = system_language(what);
   g_choice = -1;
-  std::string saved = "auto";
-  if (FILE* f = std::fopen(kChoiceFile, "rb")) {
-    char b[32] = {};
-    if (std::fgets(b, sizeof b, f)) saved = trim(b);
-    std::fclose(f);
+  const std::string saved = setting("language");
     if (saved != "auto") g_choice = index_of_code(saved);
-  }
   activate();
   const Chain* c = g_chain.load();
   logf("language: system %s (%s), chosen %s, active %s (%zu tables; Steam \"%s\")", kLanguages[size_t(g_system)].code,
@@ -342,10 +337,7 @@ bool i18n_set_choice(int choice) {
   if (choice < -1 || choice >= int(kLanguages.size())) return false;
   g_choice = choice;
   activate();
-  mkdir(SG_DIR, 0777);
-  FILE* f = std::fopen(kChoiceFile, "wb");
-  bool ok = f && std::fprintf(f, "%s\n", choice < 0 ? "auto" : kLanguages[size_t(choice)].code) > 0;
-  if (f) ok = std::fclose(f) == 0 && ok;
+  const bool ok = set_setting("language", choice < 0 ? "auto" : kLanguages[size_t(choice)].code);
   logf("language: chosen %s, active %s%s", choice < 0 ? "automatico" : kLanguages[size_t(choice)].code,
        kLanguages[size_t(g_active.load())].code, ok ? "" : " (not saved)");
   return ok;
@@ -398,21 +390,10 @@ bool i18n_set_game_forced(uint32_t appid, const std::string& steam) {
 }
 
 std::string i18n_game_supported(uint32_t appid) {
+  char dir[96], v[2048] = {};
+  std::snprintf(dir, sizeof dir, SG_LIBRARY_DIR "/%u", appid);
+  if (sc_acf_get(dir, appid, "sg_languages", v, sizeof v) > 0) return v;
   char p[160];
-  std::snprintf(p, sizeof p, SG_LIBRARY_DIR "/%u/appmanifest_%u.acf", appid, appid);
-  if (FILE* f = std::fopen(p, "rb")) {
-    char line[2048];
-    std::string v;
-    while (v.empty() && std::fgets(line, sizeof line, f)) {
-      const char* k = std::strstr(line, "\"sg_languages\"");
-      if (!k) continue;
-      const char* a = std::strchr(k + 14, '"');
-      const char* b = a ? std::strchr(a + 1, '"') : nullptr;
-      if (b) v.assign(a + 1, b);
-    }
-    std::fclose(f);
-    if (!v.empty()) return v;
-  }
   std::snprintf(p, sizeof p, SG_OFFLINE_DIR "/apps/%u.txt", appid);
   if (FILE* f = std::fopen(p, "rb")) {
     char line[2048];

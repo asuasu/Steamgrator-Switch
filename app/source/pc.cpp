@@ -188,7 +188,7 @@ bool find(PcInfo& out, int ms, const std::function<bool()>& stop, const std::str
       if (pc.name.empty()) pc.name = ip;
       pc.how = i == 1 ? "announced by the PC"
                : !has_first || from.sin_addr.s_addr != one_ip.s_addr ? "answer to the network search"
-               : only ? "typed address" : "last address, pc_ip.txt";
+               : only ? "typed address" : "last address";
       out = pc;
       found = true;
     }

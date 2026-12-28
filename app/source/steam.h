@@ -1,4 +1,4 @@
-// The UI thread only reads this state and posts requests. It must not touch the session, the network or the SD.
+// The UI thread only reads this and posts requests, it never touches the network or the SD.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -7,6 +7,7 @@
 #include <vector>
 #include "achievements.h"
 #include "image.h"
+#include "modules.h"
 #include "pc.h"
 #include "store.h"
 
@@ -85,6 +86,8 @@ struct Shared {
   std::vector<SaveAnswer> save_answers;
   uint32_t save_check = 0;
   int save_check_state = kSaveIdle;
+  uint32_t save_leaving = 0;   // the game that just ended, while its saves sync
+  std::atomic<bool> save_leaving_stop{false};
 
   // The worker clears requests once taken.
   // A queue from a previous launch comes back as interrupted, so nothing downloads without asking.
@@ -114,6 +117,14 @@ struct Shared {
   bool exe_failed = false;
   int exe_gen = 0;
 
+  // The UI sets scan_want, scan_exe and scan_mods, pc_thread answers in scan_found and clears scan_want.
+  uint32_t scan_want = 0;
+  std::string scan_exe;   // the one that opens, "" for Steam's
+  std::vector<Module> scan_mods;
+  std::vector<std::string> scan_found;
+  bool scan_failed = false;
+  std::atomic<bool> scan_stop{false};
+
   uint64_t steamid = 0;
   std::string persona;
   std::vector<std::string> saved_accounts;
@@ -127,6 +138,7 @@ struct Shared {
   std::atomic<bool> leave{false};
   int session_gen = 0;
   std::atomic<bool> offline_chosen{false};
+  std::atomic<bool> shared_logon{false};   // the session plugin holds the logon: a game needs none of its own
 
   void set_phase(Phase p) { std::lock_guard<std::mutex> l(mu); phase = p; gen++; }
 };
@@ -135,10 +147,9 @@ struct Shared {
 #define SG_TOKEN_FILE SG_DIR "/steamgrator.token"   // same format as the CLI
 #define SG_LIBRARY_DIR SG_DIR "/library"
 #define SG_COVER_DIR SG_DIR "/cache/covers"
-#define SG_PC_IP_FILE SG_DIR "/pc_ip.txt"
-#define SG_OFFLINE_FILE SG_DIR "/offline.txt"
-#define SG_CLOUD_FILE SG_DIR "/cloud_sync.txt"     // no file means on
 #define SG_OFFLINE_DIR SG_DIR "/offline"
+#define SG_WINE_STEAM_DIR SG_DIR "/wine/steam"
+#define SG_WINE_EXITED SG_DIR "/wine/exited.txt"   // appid of a game that ended by itself, written by wine.nro
 #define SG_STORE_FILE SG_DIR "/cache/store.txt"
 #define SG_DOWNLOADS_FILE SG_DIR "/downloads.txt"   // the queue first, then the interrupted ones
 #define SG_ACCOUNTS_DIR SG_DIR "/accounts"

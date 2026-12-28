@@ -46,9 +46,13 @@ if(NOT EXISTS ${PORTLIBS_SWITCH2}/lib/libouncevk-gl.a)
   message(FATAL_ERROR "OunceVK is missing (${PORTLIBS_SWITCH2}/lib/libouncevk-gl.a): install the ouncevk package")
 endif()
 
-add_executable(steamgrator source/main.cpp source/steam.cpp source/saves.cpp source/qr.cpp source/image.cpp source/rml_cpu.cpp
+include(dkp-embedded-binary)
+add_subdirectory(../plugin plugin EXCLUDE_FROM_ALL)
+dkp_add_embedded_binary_library(session_nso_data session_nso)
+
+add_executable(steamgrator source/main.cpp source/steam.cpp source/session.cpp source/settings.cpp source/saves.cpp source/qr.cpp source/image.cpp source/rml_cpu.cpp
   source/rml_gles.cpp source/store.cpp source/ui.cpp source/i18n.cpp source/cdn_http.cpp source/update.cpp
-  source/achievements.cpp source/ach_io.cpp source/pc.cpp)
+  source/achievements.cpp source/ach_io.cpp source/pc.cpp source/drm_files.cpp source/profiles.cpp source/modules.cpp source/repo_ini.cpp)
 target_include_directories(steamgrator PRIVATE ${TP}/stb ${PORTLIBS_SWITCH2}/include)
 target_compile_options(steamgrator PRIVATE -Wall -fno-exceptions)
 set(SG_PROXY "" CACHE STRING "ip:port of the proxy built into the app; empty: only sdmc:/steamgrator/proxy.txt")
@@ -59,7 +63,11 @@ target_compile_definitions(steamgrator PRIVATE SG_PROXY="${SG_PROXY}" SG_VERSION
 if(SG_UPDATE_URL)
   target_compile_definitions(steamgrator PRIVATE SG_UPDATE_MANIFEST_URL="${SG_UPDATE_URL}")
 endif()
-target_link_libraries(steamgrator PRIVATE steamcore RmlUi::Core ${FT_DEPS} ${PORTLIBS_SWITCH2}/lib/libouncevk-gl.a stdc++ m)
+set(SG_MODULES_URL "" CACHE STRING "URL of modules.ini, http only for tests on the local network")
+if(SG_MODULES_URL)
+  target_compile_definitions(steamgrator PRIVATE SG_MODULES_URL="${SG_MODULES_URL}")
+endif()
+target_link_libraries(steamgrator PRIVATE steamcore session_nso_data RmlUi::Core ${FT_DEPS} ${PORTLIBS_SWITCH2}/lib/libouncevk-gl.a stdc++ m)
 nx_generate_nacp(steamgrator.nacp NAME "Steamgrator" AUTHOR "Steamgrator" VERSION "0.2.0")
-# icon: 256x256 JPEG, drawn by app/tools/make_icon.py
+# icon: 256x256 JPEG
 nx_create_nro(steamgrator NACP steamgrator.nacp ICON ${CMAKE_CURRENT_SOURCE_DIR}/icon.jpg ROMFS ${CMAKE_CURRENT_SOURCE_DIR}/romfs)

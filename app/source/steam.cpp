@@ -18,12 +18,17 @@
 #include "saves.h"
 #include "steamcore.h"
 #include "cm.h"
+#include "daemon.h"
+#include "drm_files.h"
 #include "https.h"
 #include "cdn_http.h"
 #include "i18n.h"
 #include "kv.h"
 #include "offline.h"
 #include "pc.h"
+#include "repo_ini.h"
+#include "session.h"
+#include "settings.h"
 #include "update.h"
 
 namespace {
@@ -171,25 +176,6 @@ std::string to_hex(const std::string& b) {
   return h;
 }
 
-// Anything else (network, rate limit) keeps the token.
-bool token_rejected(const char* err) {
-  if (!std::strcmp(err, "bad token")) return true;
-  int er = 0;
-  if (std::sscanf(err, "logon eresult %d", &er) != 1) return false;
-  switch (er) {
-    case 5:    // InvalidPassword
-    case 8:    // InvalidParam
-    case 15:   // AccessDenied
-    case 18:   // AccountNotFound
-    case 27:   // Expired
-    case 65:   // InvalidLoginAuthCode
-    case 88:   // TwoFactorCodeMismatch
-      return true;
-    default:
-      return false;
-  }
-}
-
 bool installed(uint32_t appid) {
   char p[160];
   std::snprintf(p, sizeof p, SG_LIBRARY_DIR "/%u/appmanifest_%u.acf", appid, appid);
@@ -247,22 +233,8 @@ void use_proxy(Shared& sh, const PcInfo& pc, bool log) {
   const std::string from = pc.ok() && use == pc.ip + ":" + std::to_string(pc.http) ? pc.how : "configured: proxy.txt or this build";
   if (changed || log) sg_log(sh, "proxy in use: %s", use.empty() ? "(none: direct connection)" : (use + " (" + from + ")").c_str());
 }
-std::string pc_saved_ip() {
-  char line[64] = "";
-  if (FILE* f = std::fopen(SG_PC_IP_FILE, "r")) {
-    if (!std::fgets(line, sizeof line, f)) line[0] = 0;
-    std::fclose(f);
-  }
-  line[std::strcspn(line, "\r\n")] = 0;
-  return pc_parse_ip(line);
-}
-void pc_save_ip(const std::string& ip) {
-  if (ip == pc_saved_ip()) return;
-  if (FILE* f = std::fopen(SG_PC_IP_FILE, "w")) {
-    std::fprintf(f, "%s\n", ip.c_str());
-    std::fclose(f);
-  }
-}
+std::string pc_saved_ip() { return pc_parse_ip(setting("pc_ip").c_str()); }
+void pc_save_ip(const std::string& ip) { set_setting("pc_ip", ip); }
 void pc_setup(Shared& sh, bool screen = false) {
   PcInfo pc;
   std::string typed;
@@ -324,15 +296,16 @@ void pc_setup(Shared& sh, bool screen = false) {
 }
 
 std::string lower(std::string s);
-void find_exes(Shared& sh, uint32_t appid) {
-  char dir[512] = {}, exe[512] = {};
+// Of the game, the closest to its folder first. exe is Steam's. False when the PC did not answer.
+bool list_exes(Shared& sh, uint32_t appid, PcClient& c, std::vector<PcFile>& found, std::string& exe) {
+  char dir[512] = {}, steams[512] = {};
   sc_acf_get(app_dir(appid).c_str(), appid, "installdir", dir, sizeof dir);
-  sc_acf_get(app_dir(appid).c_str(), appid, "sg_exe", exe, sizeof exe);
-  for (char* p = exe; *p; p++)
-    if (*p == '\\') *p = '/';
-  std::vector<std::string> found;
-  auto add = [&](const std::string& path) {
-    if (path.size() > 4 && lower(path.substr(path.size() - 4)) == ".exe" && path.find('"') == std::string::npos) found.push_back(path);
+  sc_acf_get(app_dir(appid).c_str(), appid, "sg_exe", steams, sizeof steams);
+  exe = steams;
+  std::replace(exe.begin(), exe.end(), '\\', '/');
+  auto add = [&](const PcFile& f) {
+    const std::string& path = f.path;
+    if (path.size() > 4 && lower(path.substr(path.size() - 4)) == ".exe" && path.find('"') == std::string::npos) found.push_back(f);
   };
   bool failed = false;
   if (remote_entry(appid)) {
@@ -341,13 +314,12 @@ void find_exes(Shared& sh, uint32_t appid) {
       std::lock_guard<std::mutex> l(sh.mu);
       pc = sh.pc;
     }
-    PcClient c;
     std::vector<PcFile> files;
     std::string err;
     c.wait_ms = 2500;
     failed = !pc.lib || !c.open(pc.ip, pc.lib) || !c.tree(appid, files, err);
     for (const PcFile& f : files)
-      if (!f.dir) add(f.path);
+      if (!f.dir) add(f);
   } else if (dir[0]) {
     const std::string root = app_dir(appid) + "/common/" + dir;
     std::vector<std::string> todo{""};
@@ -362,17 +334,27 @@ void find_exes(Shared& sh, uint32_t appid) {
         struct stat st;
         const bool is_dir = e->d_type == DT_DIR || (e->d_type == DT_UNKNOWN && stat((root + "/" + path).c_str(), &st) == 0 && S_ISDIR(st.st_mode));
         if (is_dir) todo.push_back(path);
-        else add(path);
+        else add({false, 0, 0, path});
       }
       closedir(d);
     }
   }
   auto depth = [](const std::string& p) { return std::count(p.begin(), p.end(), '/'); };
-  std::sort(found.begin(), found.end(), [&](const std::string& a, const std::string& b) {
-    const auto da = depth(a), db = depth(b);
-    return da != db ? da < db : lower(a) < lower(b);
+  std::sort(found.begin(), found.end(), [&](const PcFile& a, const PcFile& b) {
+    const auto da = depth(a.path), db = depth(b.path);
+    return da != db ? da < db : lower(a.path) < lower(b.path);
   });
   if (found.size() > 300) found.resize(300);
+  return !failed;
+}
+
+void find_exes(Shared& sh, uint32_t appid) {
+  PcClient c;
+  std::vector<PcFile> files;
+  std::string exe;
+  const bool failed = !list_exes(sh, appid, c, files, exe);
+  std::vector<std::string> found;
+  for (const PcFile& f : files) found.push_back(f.path);
   sg_log(sh, "executables of %u: %zu%s", appid, found.size(), failed ? " (the PC did not answer)" : "");
   std::lock_guard<std::mutex> l(sh.mu);
   sh.exe_for = appid;
@@ -383,13 +365,81 @@ void find_exes(Shared& sh, uint32_t appid) {
   sh.exe_gen++;
   sh.gen++;
 }
+
+// Looks for the signatures of scan_mods in the game's executables, the one that opens first.
+// shortcut: 64 MB of each and 256 MB in all, raise them if a signature is ever past that.
+constexpr uint64_t kScanFile = 64u << 20, kScanAll = 256u << 20;
+void scan_exes(Shared& sh, uint32_t appid) {
+  const uint64_t t0 = mono_ms();
+  std::string own, exe, hit, data, err;
+  std::vector<Module> mods;
+  {
+    std::lock_guard<std::mutex> l(sh.mu);
+    own = lower(sh.scan_exe);
+    mods = sh.scan_mods;
+  }
+  PcClient c;
+  std::vector<PcFile> files;
+  bool ok = list_exes(sh, appid, c, files, exe);
+  exe = lower(exe);
+  auto opens = [&](const PcFile& f) { return lower(f.path) == own ? 2 : lower(f.path) == exe ? 1 : 0; };
+  std::stable_sort(files.begin(), files.end(), [&](const PcFile& a, const PcFile& b) { return opens(a) > opens(b); });
+  const bool remote = remote_entry(appid);
+  char dir[512] = {};
+  sc_acf_get(app_dir(appid).c_str(), appid, "installdir", dir, sizeof dir);
+  SignatureScan scan(mods);
+  uint64_t all = 0;
+  int read = 0;
+  bool left = true;
+  auto stop = [&] { return sh.quit || sh.scan_stop; };
+  for (const PcFile& f : files) {
+    if (!left || !ok || stop() || all >= kScanAll) break;
+    if (!opens(f) && !module_scan_wants(f.path)) continue;
+    FILE* in = remote ? nullptr : std::fopen((app_dir(appid) + "/common/" + dir + "/" + f.path).c_str(), "rb");
+    if (!remote && !in) continue;
+    if (in) std::setvbuf(in, nullptr, _IONBF, 0);
+    scan.next_file();
+    read++;
+    for (uint64_t at = 0; at < kScanFile && left && !stop();) {
+      if (remote) {
+        const uint64_t n = std::min<uint64_t>(1u << 20, f.size - at);
+        if (!n) break;
+        ok = c.ask("READ " + std::to_string(appid) + " " + std::to_string(f.size) + " " + std::to_string(f.time) + " " +
+                   std::to_string(at) + " " + std::to_string(n) + " " + f.path, data, err) && data.size() == n;
+      } else {
+        data.resize(1u << 20);
+        data.resize(std::fread(&data[0], 1, data.size(), in));
+        ok = !std::ferror(in);
+      }
+      if (!ok || data.empty()) break;
+      at += data.size();
+      all += data.size();
+      left = scan.feed(data.data(), data.size());
+      if (hit.empty() && !scan.found.empty()) hit = f.path;
+    }
+    if (in) std::fclose(in);
+  }
+  ok = ok && read && !stop();
+  sg_log(sh, "modules %u: looked in %d of %zu executables (%llu MB, %llu ms)%s: %s%s%s", appid, read, files.size(),
+         (unsigned long long)(all >> 20), (unsigned long long)(mono_ms() - t0), ok ? "" : ", not finished",
+         scan.found.empty() ? "nothing" : module_list(scan.found).c_str(), hit.empty() ? "" : " in ", hit.c_str());
+  std::lock_guard<std::mutex> l(sh.mu);
+  if (sh.scan_want != appid) return;   // the UI gave up
+  sh.scan_found = scan.found;
+  sh.scan_failed = !ok;
+  sh.scan_want = 0;
+  sh.gen++;
+}
+
 bool exe_wait(Shared& sh, int ms) {
   for (const uint64_t t0 = mono_ms(); mono_ms() - t0 < uint64_t(ms);) {
-    uint32_t want;
+    uint32_t want, scan;
     {
       std::lock_guard<std::mutex> l(sh.mu);
       want = sh.exe_want;
+      scan = sh.scan_want;
     }
+    if (scan) scan_exes(sh, scan);
     if (want) find_exes(sh, want);
     if (!sleep_or_quit(sh, 100)) return false;
   }
@@ -412,7 +462,10 @@ void pc_thread(void* arg) {
       exe_wait(sh, 1000);
       continue;
     }
-    if ((!pc.ok() || missed) && pc_find(pc, 5000, [&] { return sh.quit.load(); }, pc_saved_ip())) {
+    if ((!pc.ok() || missed) && pc_find(pc, 5000, [&] {
+          std::lock_guard<std::mutex> l(sh.mu);
+          return sh.quit || sh.scan_want;   // a game waits for it
+        }, pc_saved_ip())) {
       pc_save_ip(pc.ip);
       const int gen = g_proxy_gen;
       use_proxy(sh, pc, false);
@@ -528,6 +581,10 @@ struct Worker {
   // The official client also logs off when it signs out.
   void logoff() {
     if (!s || s->dead || offline || !sc_steamid(s)) return;
+    if (s->via_daemon) {
+      sg_log(sh, "session plugin: log off (%s): %s", account.c_str(), daemon_kill() ? "ok" : "no answer");
+      return;
+    }
     cm_send(*s, 706, pb::Writer());
     sg_log(sh, "logoff sent (%s)", account.c_str());
   }
@@ -703,6 +760,7 @@ struct Worker {
   }
 
   int qr_login() {
+    int unused = 0;   // codes that ran out in a row
     for (int attempt = 0; !stopping(); attempt++) {
       pb::Writer dd;
       dd.str(1, kDevice);
@@ -719,6 +777,10 @@ struct Worker {
       if (r.eresult != 1) {
         set_message(sh, trf("msg.qr_refused", {std::to_string(r.eresult)}));
         sg_log(sh, "BeginAuthSessionViaQR eresult %d", r.eresult);
+        if (r.eresult == 84) {
+          logon_result(84);
+          sign_in_paused();
+        }
         return kFail;
       }
       uint64_t client_id = 0;
@@ -759,7 +821,22 @@ struct Worker {
           return s->dead ? kLost : kFail;
         }
         if (r.eresult != 1) {
-          sg_log(sh, "QR session ended (eresult %d), making another", r.eresult);
+          sg_log(sh, "QR session ended (eresult %d)", r.eresult);
+          if (++unused >= 3) {   // nobody is looking
+            {
+              std::lock_guard<std::mutex> l(sh.mu);
+              sh.qr_url.clear();
+              sh.message = tr("msg.qr_paused");
+              sh.message_error = false;
+              sh.gen++;
+            }
+            for (bool asked = false; !asked;) {
+              if (!nap(1000, &sh.req_new_qr)) return kQuit;
+              std::lock_guard<std::mutex> l(sh.mu);
+              asked = sh.req_new_qr;
+            }
+            unused = 0;
+          }
           restart = true;
           break;
         }
@@ -795,25 +872,82 @@ struct Worker {
     return kQuit;
   }
 
-  int establish() {
-    for (int lost = 0; !stopping();) {
-      if (!connect()) return kFail;
-      if (!token.empty()) {
-        sh.set_phase(Phase::LoggingOn);
-        sg_log(sh, "logging on as %s...", account.c_str());
-        if (sc_logon_token(s, account.c_str(), token.c_str())) {
+  // Trying during Steam's pause would only make it longer.
+  bool sign_in_paused() {
+    const int wait = logon_wait_s();
+    if (wait <= 0) return false;
+    set_message(sh, trf("msg.logon_limited", {std::to_string((wait + 59) / 60)}));
+    if (!pause_logged) sg_log(sh, "sign-ins are paused for %d s, to stay under Steam's limit", wait);
+    pause_logged = true;
+    return true;
+  }
+  bool pause_logged = false;
+
+  void logged_on() {
+    sh.shared_logon = s->via_daemon;
           {
             std::lock_guard<std::mutex> l(sh.mu);
             sh.account = account;
             sh.gen++;
           }
-          // sg_log takes sh.mu, which is not recursive.
-          sg_log(sh, "logged on: %s (steamid %llu)", account.c_str(), (unsigned long long)sc_steamid(s));
+    // sg_log takes sh.mu, which is not recursive.
+    sg_log(sh, "logged on: %s (steamid %llu)%s", account.c_str(), (unsigned long long)sc_steamid(s),
+           s->via_daemon ? ", through the session plugin" : "");
+  }
+
+  // The plugin's logon, new if it has none. The next games use it too.
+  bool join_session() {
+    sh.shared_logon = false;
+    if (session_plugin_state() != SessionPlugin::On) {
+      if (daemon_kill()) sg_log(sh, "session plugin: not in use; closed the session it still held");
+      return false;
+    }
+    if (s) sc_close(s);
+    s = sc_open();
+    if (daemon_attach(*s, account)) return true;
+    if (logon_wait_s() > 0) return false;
+    sh.set_phase(Phase::LoggingOn);
+    daemon_kill();   // another account's
+    const char* proxy = std::getenv("STEAMGRATOR_PROXY");
+    if (!session_plugin_start(proxy ? proxy : "")) {
+      if (!plugin_logged) sg_log(sh, "session plugin: not running (%s); logging on directly", session_plugin_detail().c_str());
+      plugin_logged = true;
+      return false;
+    }
+    sg_log(sh, "session plugin: logging on as %s...", account.c_str());
+    for (int i = 0; i < 50 && nap(100); i++) {
+      if (daemon_attach(*s, account)) return true;
+      if (s->err.compare(0, 14, "daemon refused") == 0) break;   // its logon failed
+    }
+    sg_log(sh, "session plugin: %s (%s); logging on directly", s->err.c_str(), session_plugin_status().c_str());
+    return false;
+  }
+  bool plugin_logged = false;
+
+  int establish() {
+    for (int lost = 0; !stopping();) {
+      if (!token.empty() && join_session()) {
+        net_down = pause_logged = false;
+        logged_on();
+        return kOk;
+      }
+      if (stopping()) return kQuit;
+      if (sign_in_paused()) { net_down = false; return kFail; }
+      pause_logged = false;
+      if (!connect()) return kFail;
+      if (!token.empty()) {
+        sh.set_phase(Phase::LoggingOn);
+        sg_log(sh, "logging on as %s...", account.c_str());
+        if (sc_logon_token(s, account.c_str(), token.c_str())) {
+          logged_on();
           return kOk;
         }
         std::string err = sc_error(s);
         sg_log(sh, "logon failed: %s", err.c_str());
-        if (!token_rejected(err.c_str())) { set_message(sh, trf("msg.logon_failed", {err})); return kFail; }
+        if (!logon_token_rejected(s->logon_eresult)) {   // network or rate limit: keep the token
+          if (logon_wait_s() < 60 || !sign_in_paused()) set_message(sh, trf("msg.logon_failed", {err}));
+          return kFail;
+        }
         token.clear();   // kept on the SD until a new one replaces it
         continue;        // the CM may close a refused connection
       }
@@ -1328,7 +1462,7 @@ struct Worker {
     heartbeat();
   }
 
-  // Works only for accounts that logged on online here before. until_proxy returns false once the PC shows up.
+  // Only for accounts that were online here before. until_proxy returns false once the PC shows up.
   bool run_offline(bool fallback = false, bool until_proxy = false) {
     const int proxy_gen = g_proxy_gen;
     refresh_sd(true);
@@ -1339,7 +1473,7 @@ struct Worker {
     if (!steamid || n < 0 || sc_offline_steamid(account.c_str()) != steamid) {
       sg_log(sh, "offline mode: %s never signed in online on this console", account.empty() ? "(not signed in)" : account.c_str());
       if (fallback) return false;
-      set_message(sh, trf("msg.offline_never", {SG_OFFLINE_FILE}));
+      set_message(sh, tr("msg.offline_never"));
       sh.set_phase(Phase::Error);
       while (nap(1000)) {
       }
@@ -1447,6 +1581,24 @@ struct Worker {
     return false;
   }
 
+  uint64_t drm_files_next = 0;
+  bool drm_files_told = false;
+  void drm_files_step() {
+    if (drm_files_next == UINT64_MAX || mono_ms() < drm_files_next) return;
+    std::string err;
+    if (!drm_files_missing(SG_WINE_STEAM_DIR)) {
+      drm_files_next = UINT64_MAX;
+    } else if (drm_files_get(SG_WINE_STEAM_DIR, err)) {
+      sg_log(sh, "files for Steam's DRM downloaded");
+      drm_files_next = UINT64_MAX;
+    } else {
+      sg_log(sh, "files for Steam's DRM: %s", err.c_str());
+      drm_files_next = mono_ms() + 60000;
+      if (!drm_files_told) set_message(sh, tr("msg.drm_files"));
+      drm_files_told = true;
+    }
+  }
+
   void run() {
     if (sg_offline_mode()) {
       run_offline();
@@ -1456,10 +1608,12 @@ struct Worker {
     publish_accounts(sh);
     load_token(account, token);
     bool logged = false, have_library = false;
+    int library_fails = 0;
     uint64_t logon_ms = 0;
     while (!stopping()) {
       if (!logged || !have_library) {
         const int proxy_gen = g_proxy_gen;
+        if (logged && s->dead) logged = false;
         int r = logged ? kOk : establish();
         if (r == kQuit) break;
         if (r == kOk) {
@@ -1474,6 +1628,7 @@ struct Worker {
             fetch_collections();
           }
           else r = kFail;
+          library_fails = r == kFail ? library_fails + 1 : 0;
           logon_ms = mono_ms();
         }
         if (r == kFail && take_offline_request()) {
@@ -1488,13 +1643,23 @@ struct Worker {
           sg_log(sh, "offline mode unavailable; still trying online");
         }
         if (r == kFail) {
-          logged = false;
+          // a library that failed to load is asked for again on the same connection first
+          if (s && s->dead) logged = false;
+          if (library_fails >= 3) { logged = false; library_fails = 0; }
           sh.set_phase(Phase::Error);
           {
             std::lock_guard<std::mutex> l(sh.mu);
             sh.req_retry = false;
           }
-          if (!nap(30000, &sh.req_retry)) break;
+          const uint64_t until = mono_ms() + uint64_t(std::max(30, std::min(60, logon_wait_s()))) * 1000;
+          bool asked = false;
+          while (!asked && mono_ms() < until && !stopping()) {
+            if (logged) heartbeat();
+            nap(1000, &sh.req_retry);
+            std::lock_guard<std::mutex> l(sh.mu);
+            asked = sh.req_retry;
+          }
+          if (stopping()) break;
           if (take_offline_request()) {
             if (go_offline()) return;
             continue;
@@ -1505,6 +1670,7 @@ struct Worker {
         }
         continue;
       }
+      drm_files_step();
       uint32_t want = 0, drop = 0;
       {
         std::lock_guard<std::mutex> l(sh.mu);
@@ -1550,8 +1716,7 @@ struct Worker {
     sg_log(sh, "worker ended");
   }
 };
-// One kept connection per thread, 40 covers went from 4.6 s to 0.8 s compared to one connection each.
-// 5 threads because the console only has 8 BSD sessions. Only one runs during an install, which needs the sockets.
+// Connections are kept open, much faster for covers. Only one thread during an install, it needs the sockets.
 constexpr int kCoverThreads = 5;
 constexpr uint64_t kCoverIdleMs = 8000;
 constexpr const char* kCdnHost = "cdn.cloudflare.steamstatic.com";
@@ -1762,8 +1927,7 @@ void cover_thread(void* arg) {
     sh.gen++;
   }
 }
-// The store allows about 200 requests per 5 minutes per address, hence the 1.5 s between them.
-// Paused during installs, which need the sockets.
+// The store allows about 200 requests every 5 minutes. Paused during installs.
 std::string store_file(const std::string& lang) {
   return lang == "brazilian" ? std::string(SG_STORE_FILE) : SG_DIR "/cache/store-" + lang + ".txt";
 }
@@ -1875,45 +2039,10 @@ void sg_log(Shared& sh, const char* fmt, ...) {
   sh.gen++;
 }
 
-bool sg_offline_mode() {
-  FILE* f = std::fopen(SG_OFFLINE_FILE, "rb");
-  if (!f) return false;
-  int c = std::fgetc(f);
-  std::fclose(f);
-  return c == '1';
-}
-
-namespace {
-std::atomic<int> g_cloud_sync{-1};   // -1: not read yet
-}
-bool sg_cloud_sync() {
-  int v = g_cloud_sync;
-  if (v < 0) {
-    v = 1;
-    if (FILE* f = std::fopen(SG_CLOUD_FILE, "rb")) {
-      v = std::fgetc(f) != '0';
-      std::fclose(f);
-    }
-    g_cloud_sync = v;
-  }
-  return v != 0;
-}
-bool sg_set_cloud_sync(bool on) {
-  mkdir(SG_DIR, 0777);
-  FILE* f = std::fopen(SG_CLOUD_FILE, "wb");
-  bool ok = f && std::fputs(on ? "1\n" : "0\n", f) >= 0;
-  if (f) ok = std::fclose(f) == 0 && ok;
-  if (ok) g_cloud_sync = on;
-  return ok;
-}
-
-bool sg_set_offline_mode(bool on) {
-  mkdir(SG_DIR, 0777);
-  FILE* f = std::fopen(SG_OFFLINE_FILE, "wb");
-  bool ok = f && std::fputs(on ? "1\n" : "0\n", f) >= 0;
-  if (f) ok = std::fclose(f) == 0 && ok;
-  return ok;
-}
+bool sg_offline_mode() { return setting_on("offline"); }
+bool sg_set_offline_mode(bool on) { return set_setting("offline", on ? "1" : "0"); }
+bool sg_cloud_sync() { return setting_on("cloud_sync"); }
+bool sg_set_cloud_sync(bool on) { return set_setting("cloud_sync", on ? "1" : "0"); }
 
 namespace {
 void next_session(Shared& sh) {
@@ -1981,6 +2110,8 @@ void next_session(Shared& sh) {
     sh.save_conflicts.clear();
     sh.save_answers.clear();
     sh.save_check_state = Shared::kSaveIdle;
+    sh.save_leaving = 0;
+    sh.save_leaving_stop = false;
     sh.pc_copy.clear();
     sh.pc_play_state = Shared::kPcIdle;
     sh.ach_want = 0;
@@ -1998,7 +2129,7 @@ void next_session(Shared& sh) {
 }  // namespace
 
 void steam_worker(Shared* sh) {
-  // No fixed core. On the default one they compete with the UI and the worker.
+  // No fixed core, on the default one they compete with the UI.
   static CoverThread args[kCoverThreads];
   Thread th[kCoverThreads];
   bool started[kCoverThreads] = {};
@@ -2025,6 +2156,10 @@ void steam_worker(Shared* sh) {
                              R_SUCCEEDED(threadStart(&store_th));
   if (!store_started) sg_log(*sh, "store thread failed");
   if (sh->hold_login) update_check();   // after pc_setup, which chooses the proxy
+  if (!sh->offline_chosen) {
+    static Shared* const log_sh = sh;
+    repo_inis_check([](const char* line) { sg_log(*log_sh, "%s", line); });
+  }
   while (sh->hold_login && !sh->quit) svcSleepThread(20000000ll);
   while (!sh->quit) {
     sh->offline_chosen = sg_offline_mode();

@@ -1,4 +1,4 @@
-// Allocations are always checked, the console can't recover from a fault.
+// Always check allocations, a crash can't be caught here.
 #pragma once
 #include <cstddef>
 #include <cstdint>

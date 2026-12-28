@@ -13,12 +13,15 @@
 #include <sys/stat.h>
 #include "https.h"
 #include "mbedtls/sha256.h"
+#include "modules.h"
 #include "net.h"
+#include "settings.h"
 #ifdef _WIN32
 #include <direct.h>
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #endif
 
@@ -395,7 +398,7 @@ constexpr int kTimeoutMs = 30000;
 }  // namespace
 
 int http_fetch(const std::string& url_in, uint64_t offset, const Sink& sink, std::string& err, bool* resumed,
-               int64_t* length, const std::atomic<bool>* cancel) {
+               int64_t* length, const std::atomic<bool>* cancel, uint64_t limit) {
   std::string url = url_in;
   if (resumed) *resumed = false;
   if (length) *length = -1;
@@ -416,7 +419,7 @@ int http_fetch(const std::string& url_in, uint64_t offset, const Sink& sink, std
                       ((u.tls && u.port != 443) || (!u.tls && u.port != 80) ? ":" + std::to_string(u.port) : "") +
                       "\r\nUser-Agent: Mozilla/5.0 (Nintendo Switch; Steamgrator updater)\r\nAccept: */*\r\n"
                       "Accept-Encoding: identity\r\nConnection: close\r\n";
-    if (offset) req += "Range: bytes=" + std::to_string(offset) + "-\r\n";
+    if (offset || limit) req += "Range: bytes=" + std::to_string(offset) + "-" + (limit ? std::to_string(offset + limit - 1) : "") + "\r\n";
     req += "\r\n";
     if (!c.send(req)) {
       err = "sending failed to " + u.host;
@@ -543,7 +546,7 @@ int http_fetch(const std::string& url_in, uint64_t offset, const Sink& sink, std
           }
           const size_t take = size_t(std::min<uint64_t>(left, raw.size() - p));
           if (!give(raw.data() + p, take)) {
-            err = "interrompido";
+            err = "interrupted";
             return -1;
           }
           p += take;
@@ -562,7 +565,7 @@ int http_fetch(const std::string& url_in, uint64_t offset, const Sink& sink, std
       }
     } else {
       if (!give(rest.data(), rest.size())) {
-        err = "interrompido";
+        err = "interrupted";
         return -1;
       }
       while (clen < 0 || got < uint64_t(clen)) {
@@ -578,7 +581,7 @@ int http_fetch(const std::string& url_in, uint64_t offset, const Sink& sink, std
         }
         const size_t take = clen < 0 ? n : size_t(std::min<uint64_t>(n, uint64_t(clen) - got));
         if (!give(buf, take)) {
-          err = "interrompido";
+          err = "interrupted";
           return -1;
         }
       }
@@ -589,7 +592,8 @@ int http_fetch(const std::string& url_in, uint64_t offset, const Sink& sink, std
   return -1;
 }
 
-bool path_allowed(const std::string& rel) {
+namespace {
+bool path_clean(const std::string& rel) {
   if (rel.empty() || rel[0] == '/' || rel.find('\\') != std::string::npos || rel.find(':') != std::string::npos) return false;
   for (char c : rel)
     if ((uint8_t)c < 0x20) return false;
@@ -601,11 +605,17 @@ bool path_allowed(const std::string& rel) {
     if (comp.empty() || comp == "." || comp == "..") return false;
     p = e + 1;
   }
+  return true;
+}
+}
+
+bool path_allowed(const std::string& rel) {
+  if (!path_clean(rel)) return false;
   const std::string l = lower(rel);
   if (l == "switch/steamgrator.nro" || l == "switch/wine.nro") return true;
   if (starts(l, "steamgrator/wine/")) {
-    // The user's own files.
-    static const char* kKeep[] = {"steamgrator/wine/games/", "steamgrator/wine/env.txt", "steamgrator/wine/launch.env",
+    // The user's own files and choices.
+    static const char* kKeep[] = {"steamgrator/wine/games/", "steamgrator/wine/modules/", "steamgrator/wine/env.txt", "steamgrator/wine/launch.env",
                                   "steamgrator/wine/return.txt", "steamgrator/wine/run.txt"};
     for (const char* k : kKeep)
       if (k[std::strlen(k) - 1] == '/' ? starts(l, k) : l == k) return false;
@@ -626,11 +636,12 @@ namespace {
 using namespace upd;
 
 std::mutex g_mu;
-UpdateStatus g_st;
+UpdateStatus g_st, g_mod;
+UpdateStatus* g_cur = &g_st;   // the job that runs: the app's update or a module
 std::string g_root = "sdmc:";
 void (*g_log)(const char*) = nullptr;
 std::thread g_thread;
-std::atomic<bool> g_busy{false}, g_cancel{false};
+std::atomic<bool> g_busy{false}, g_cancel{false}, g_quit{false};
 
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void logf(const char* fmt, ...) {
@@ -646,8 +657,8 @@ void logf(const char* fmt, ...) {
 template <class F>
 void set(F f) {
   std::lock_guard<std::mutex> l(g_mu);
-  f(g_st);
-  g_st.gen++;
+  f(*g_cur);
+  g_cur->gen++;
 }
 
 std::string sg_path(const std::string& rel) { return g_root + "/" + rel; }
@@ -742,14 +753,6 @@ bool move_over(const std::string& from, const std::string& to) {
   std::remove(from.c_str());
   return true;
 }
-bool write_text(const std::string& path, const std::string& text) {
-  const std::string tmp = path + ".tmp";
-  FILE* f = std::fopen(tmp.c_str(), "wb");
-  if (!f) return false;
-  bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-  ok = std::fclose(f) == 0 && ok;
-  return ok && move_over(tmp, path);
-}
 bool read_text(const std::string& path, std::string& out, size_t max = 1 << 20) {
   FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) return false;
@@ -786,14 +789,16 @@ struct Fail {
 
 bool fetch_small(const std::string& url, std::string& out, size_t max, std::string& err) {
   out.clear();
+  bool too_big = false;
   int st = http_fetch(url, 0, [&](const uint8_t* p, size_t n) {
-    if (out.size() + n > max) return false;
+    too_big = out.size() + n > max;
+    if (too_big) return false;
     out.append(reinterpret_cast<const char*>(p), n);
     return true;
   }, err, nullptr, nullptr, &g_cancel);
   if (st == 200) return true;
   if (st > 0) err = "HTTP " + std::to_string(st);
-  else if (err == "interrompido") err = "response too large";
+  else if (too_big) err = "response too large";
   return false;
 }
 
@@ -1164,6 +1169,33 @@ bool zip_extract(FILE* f, uint64_t fsize, const ZipEntry& z, const std::string& 
   return ok;
 }
 
+bool extract_all(FILE* zf, uint64_t zsize, const std::vector<ZipEntry>& entries, const std::string& stage, Fail& f) {
+  std::string err;
+  uint64_t total = 0, done = 0;
+  for (const ZipEntry& z : entries) total += z.csize;
+  set([&](UpdateStatus& s) { s.phase = UpdateStatus::Apply; s.done = 0; s.total = total; });
+  for (const ZipEntry& z : entries) {
+    if (z.name == "sg-update.txt" || z.name.empty() || z.name.back() == '/') continue;
+    const std::string out = stage + "/" + z.name;
+    if (!make_parents(out)) {
+      f = {"upd.err.write", out};
+      return false;
+    }
+    if (!zip_extract(zf, zsize, z, out, err, [&](uint64_t n) {
+          done += n;
+          set([&](UpdateStatus& s) { s.done = done; });
+        })) {
+      f = g_cancel ? Fail{"upd.err.cancelled", ""} : Fail{"upd.err.apply", err};
+      return false;
+    }
+  }
+  if (g_cancel) {
+    f = {"upd.err.cancelled", ""};
+    return false;
+  }
+  return true;
+}
+
 bool apply(const Package& p, const Ver& from, const std::string& zip_path, bool& nro_staged, Fail& f) {
   const std::string stage = update_dir() + "/stage";
   remove_tree(stage);
@@ -1232,29 +1264,8 @@ bool apply(const Package& p, const Ver& from, const std::string& zip_path, bool&
     return false;
   }
   // Extract everything first, so a bad package changes nothing.
-  uint64_t total = 0, done = 0;
-  for (const ZipEntry& z : entries) total += z.csize;
-  set([&](UpdateStatus& s) { s.phase = UpdateStatus::Apply; s.done = 0; s.total = total; });
-  for (const ZipEntry& z : entries) {
-    if (z.name == "sg-update.txt" || z.name.empty() || z.name.back() == '/') continue;
-    const std::string out = stage + "/" + z.name;
-    if (!make_parents(out)) {
-      f = {"upd.err.write", out};
-      return false;
-    }
-    if (!zip_extract(zf, zsize, z, out, err, [&](uint64_t n) {
-          done += n;
-          set([&](UpdateStatus& s) { s.done = done; });
-        })) {
-      f = g_cancel ? Fail{"upd.err.cancelled", ""} : Fail{"upd.err.apply", err};
-      return false;
-    }
-  }
+  if (!extract_all(zf, zsize, entries, stage, f)) return false;
   hold.reset();
-  if (g_cancel) {
-    f = {"upd.err.cancelled", ""};
-    return false;
-  }
   // If this stops halfway the package is applied again, moving twice is fine.
   // The running NRO can't be replaced here.
   logf("%s: applying %zu files, %zu removals", ver_str(p.ver).c_str(), files.size(), removes.size());
@@ -1279,9 +1290,8 @@ bool apply(const Package& p, const Ver& from, const std::string& zip_path, bool&
 }
 
 std::string read_installed() {
-  std::string t;
   Ver v;
-  if (read_text(sg_path("steamgrator/version.txt"), t, 256) && parse_ver(t.substr(0, t.find('\n')), v)) return ver_str(v);
+  if (parse_ver(setting("version"), v)) return ver_str(v);
   return SG_VERSION;
 }
 
@@ -1339,8 +1349,7 @@ void run(bool apply_all) {
     if (!download(p, zip, f)) return failed(f);
     if (!apply(p, installed, zip, nro, f)) return failed(f);
     installed = p.ver;
-    if (!write_text(sg_path("steamgrator/version.txt"), ver_str(installed) + "\n"))
-      return failed({"upd.err.write", sg_path("steamgrator/version.txt")});
+    if (!set_setting("version", ver_str(installed))) return failed({"upd.err.write", SG_SETTINGS_FILE});
     std::remove(zip.c_str());
     logf("version %s installed (%zu of %zu)", ver_str(installed).c_str(), i + 1, steps.size());
     set([&](UpdateStatus& s) {
@@ -1349,6 +1358,144 @@ void run(bool apply_all) {
     });
   }
   set([&](UpdateStatus& s) { s.state = UpdateStatus::Done; });
+}
+
+bool module_path_allowed(const std::string& rel) {
+  return path_clean(rel) && (starts(rel, "drive_c/") || rel == "system.reg" || rel == "user.reg");
+}
+
+bool enough_space(uint64_t need, Fail& f) {
+#ifndef _WIN32
+  struct statvfs v;
+  if (statvfs((g_root + "/").c_str(), &v) == 0 && uint64_t(v.f_bavail) * (v.f_frsize ? v.f_frsize : v.f_bsize) < need) {
+    f = {"upd.err.space", std::to_string((need >> 20) + 1)};
+    return false;
+  }
+#endif
+  return true;
+}
+
+std::string module_dir(const std::string& name) { return sg_path("steamgrator/wine/modules/" + name); }
+
+// The folder gets its name at the end. The zip stays until then, so an interrupted install can go on.
+bool install_module(const Module& m, Fail& f) {
+  Package p;
+  p.ver.major = m.version;
+  p.url = m.url;
+  p.sha256 = m.sha256;
+  p.size = m.size;
+  const std::string zip = update_dir() + "/dl/module-" + m.id + "-" + std::to_string(m.version) + ".zip";
+  const std::string dir = module_dir(m.id), stage = module_dir("." + m.id + ".new"), old = module_dir("." + m.id + ".old");
+  remove_tree(stage);
+  remove_tree(old);
+  if (!make_parents(zip) || !make_parents(dir)) {
+    f = {"upd.err.write", zip};
+    return false;
+  }
+  if (!enough_space(m.size, f)) return false;
+  if (!download(p, zip, f)) {
+    if (g_cancel && !g_quit) std::remove((zip + ".part").c_str());
+    return false;
+  }
+  std::unique_ptr<FILE, int (*)(FILE*)> zf(std::fopen(zip.c_str(), "rb"), std::fclose);
+  std::vector<ZipEntry> entries;
+  std::string err;
+  if (!zf || !zip_list(zf.get(), m.size, entries, err)) {
+    f = {"upd.err.apply", zf ? err : "could not open " + zip};
+    return false;
+  }
+  uint64_t need = 0;
+  for (const ZipEntry& z : entries) {
+    if (!z.name.empty() && z.name.back() == '/') continue;
+    if (!module_path_allowed(z.name)) {
+      f = {"upd.err.apply", "path not allowed in the package: " + z.name};
+      return false;
+    }
+    need += z.usize + (128 << 10);   // exFAT's usual cluster
+  }
+  if (!enough_space(need, f)) return false;
+  if (!extract_all(zf.get(), m.size, entries, stage, f)) {
+    remove_tree(stage);
+    return false;
+  }
+  zf.reset();
+  const std::string info = stage + "/module.txt";
+  FILE* o = make_parents(info) ? std::fopen(info.c_str(), "wb") : nullptr;
+  bool ok = o && std::fprintf(o, "[module]\nversion=%d\ndlloverrides=%s\n", m.version, m.overrides.c_str()) > 0;
+  ok = o && std::fclose(o) == 0 && ok;
+  if (ok && is_dir(dir)) ok = std::rename(dir.c_str(), old.c_str()) == 0;
+  if (!ok || std::rename(stage.c_str(), dir.c_str()) != 0) {
+    std::rename(old.c_str(), dir.c_str());
+    f = {"upd.err.write", dir};
+    return false;
+  }
+  std::remove(zip.c_str());
+  remove_tree(old);
+  return true;
+}
+
+struct ModuleJob {
+  Module m;
+  std::string remove;   // a folder to delete instead
+};
+std::vector<ModuleJob> g_jobs;   // under g_mu, like the two below
+std::string g_job;               // id
+bool g_jobs_run = false;
+
+void run_modules() {
+  for (;;) {
+    ModuleJob j;
+    {
+      std::lock_guard<std::mutex> l(g_mu);
+      g_job.clear();
+      if (g_jobs.empty() || g_quit) {
+        g_cur = &g_st;
+        g_jobs_run = false;
+        g_busy = false;
+        return;
+      }
+      j = g_jobs.front();
+      g_jobs.erase(g_jobs.begin());
+      g_cancel = false;
+      if (j.remove.empty()) {
+        const int gen = g_mod.gen + 1;
+        g_mod = UpdateStatus();
+        g_mod.gen = gen;
+        g_mod.state = UpdateStatus::Working;
+        g_mod.step_version = g_job = j.m.id;
+        g_mod.total = j.m.size;
+      }
+    }
+    if (g_quit) continue;   // it may have come before g_cancel was cleared
+    if (!j.remove.empty()) {
+      remove_tree(j.remove);
+      continue;
+    }
+    Fail f;
+    const bool ok = install_module(j.m, f);
+    if (ok) logf("module %s: version %d installed", j.m.id.c_str(), j.m.version);
+    else logf("module %s: failed: %s %s", j.m.id.c_str(), f.key.c_str(), f.detail.c_str());
+    set([&](UpdateStatus& s) {
+      s.state = ok ? UpdateStatus::Done : g_cancel ? UpdateStatus::Idle : UpdateStatus::Failed;
+      s.error_key = f.key;
+      s.error_detail = f.detail;
+    });
+  }
+}
+
+// needs g_mu
+bool add_job(ModuleJob j) {
+  if (!g_jobs_run) {
+    if (g_quit || g_busy.exchange(true)) return false;
+    if (g_thread.joinable()) g_thread.join();
+    g_jobs_run = true;
+    g_cur = &g_mod;
+    g_jobs.push_back(std::move(j));
+    g_thread = std::thread(run_modules);
+  } else {
+    g_jobs.push_back(std::move(j));
+  }
+  return true;
 }
 
 void start(bool apply_all) {
@@ -1379,10 +1526,41 @@ void update_check() { start(false); }
 void update_apply() { start(true); }
 bool update_running() { return g_busy; }
 void update_shutdown() {
-  g_cancel = true;
+  g_quit = g_cancel = true;
   if (g_thread.joinable()) g_thread.join();
 }
 std::string update_installed_version() { return read_installed(); }
+
+bool module_busy(const std::string& id) {
+  std::lock_guard<std::mutex> l(g_mu);
+  return g_job == id || std::any_of(g_jobs.begin(), g_jobs.end(), [&](const ModuleJob& j) { return j.m.id == id; });
+}
+bool module_install(const Module& m) {
+  if (module_busy(m.id)) return true;
+  std::lock_guard<std::mutex> l(g_mu);
+  return add_job({m, ""});
+}
+void module_cancel(const std::string& id) {
+  std::lock_guard<std::mutex> l(g_mu);
+  if (g_job == id) g_cancel = true;
+  g_jobs.erase(std::remove_if(g_jobs.begin(), g_jobs.end(), [&](const ModuleJob& j) { return j.m.id == id; }), g_jobs.end());
+}
+bool modules_running() {
+  std::lock_guard<std::mutex> l(g_mu);
+  return g_jobs_run;
+}
+UpdateStatus module_status() {
+  std::lock_guard<std::mutex> l(g_mu);
+  return g_mod;
+}
+bool module_remove(const std::string& id) {
+  if (!module_id_ok(id) || module_busy(id)) return false;
+  const std::string old = module_dir("." + id + ".old");
+  if (is_dir(old) || std::rename(module_dir(id).c_str(), old.c_str()) != 0) return false;
+  std::lock_guard<std::mutex> l(g_mu);
+  if (!add_job({{}, old})) logf("module %s: its files go with the next install", id.c_str());   // the app is updating
+  return true;
+}
 
 bool update_swap_nro(const std::string& root, const char* self, std::string& msg) {
   const std::string pending = root + "/steamgrator/update/steamgrator.nro";

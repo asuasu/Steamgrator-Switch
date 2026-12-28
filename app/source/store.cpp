@@ -1,119 +1,14 @@
 #include "store.h"
+#include "json.h"
 #include <cstdlib>
 #include <cstring>
 
 namespace {
-void put_utf8(std::string& o, uint32_t c) {
-  if (c < 0x80) {
-    o += char(c);
-  } else if (c < 0x800) {
-    o += char(0xC0 | (c >> 6));
-    o += char(0x80 | (c & 0x3F));
-  } else if (c < 0x10000) {
-    o += char(0xE0 | (c >> 12));
-    o += char(0x80 | ((c >> 6) & 0x3F));
-    o += char(0x80 | (c & 0x3F));
-  } else {
-    o += char(0xF0 | (c >> 18));
-    o += char(0x80 | ((c >> 12) & 0x3F));
-    o += char(0x80 | ((c >> 6) & 0x3F));
-    o += char(0x80 | (c & 0x3F));
-  }
-}
 
 bool is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
 bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 char lower(char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; }   // ASCII only, UTF-8 bytes stay
-bool hex4(const std::string& s, size_t i, uint32_t& v) {
-  if (i + 4 > s.size()) return false;
-  v = 0;
-  for (size_t k = i; k < i + 4; k++) {
-    const char c = s[k];
-    v <<= 4;
-    if (is_digit(c)) v |= uint32_t(c - '0');
-    else if (c >= 'a' && c <= 'f') v |= uint32_t(c - 'a' + 10);
-    else if (c >= 'A' && c <= 'F') v |= uint32_t(c - 'A' + 10);
-    else return false;
-  }
-  return true;
-}
-
-// i ends after the closing quote.
-bool read_string(const std::string& s, size_t& i, std::string& out) {
-  out.clear();
-  if (i >= s.size() || s[i] != '"') return false;
-  for (i++; i < s.size(); i++) {
-    char c = s[i];
-    if (c == '"') {
-      i++;
-      return true;
-    }
-    if (c != '\\') {
-      out += c;
-      continue;
-    }
-    if (++i >= s.size()) return false;
-    switch (s[i]) {
-      case 'n': out += '\n'; break;
-      case 't': out += '\t'; break;
-      case 'r': out += '\r'; break;
-      case 'b': case 'f': break;
-      case 'u': {
-        uint32_t c1;
-        if (!hex4(s, i + 1, c1)) return false;
-        i += 4;
-        uint32_t c2;
-        if (c1 >= 0xD800 && c1 < 0xDC00 && i + 2 < s.size() && s[i + 1] == '\\' && s[i + 2] == 'u' && hex4(s, i + 3, c2) &&
-            c2 >= 0xDC00 && c2 < 0xE000) {
-          c1 = 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
-          i += 6;
-        } else if (c1 >= 0xD800 && c1 < 0xE000) {
-          c1 = 0xFFFD;   // lone surrogate
-        }
-        put_utf8(out, c1);
-        break;
-      }
-      default: out += s[i];
-    }
-  }
-  return false;
-}
-
-size_t skip_value(const std::string& s, size_t i) {
-  std::string tmp;
-  if (i < s.size() && s[i] == '"') return read_string(s, i, tmp) ? i : s.size();
-  int depth = 0;
-  for (; i < s.size(); i++) {
-    char c = s[i];
-    if (c == '"') {
-      if (!read_string(s, i, tmp)) return s.size();
-      i--;
-    } else if (c == '{' || c == '[') {
-      depth++;
-    } else if (c == '}' || c == ']') {
-      if (depth == 0) return i;
-      if (--depth == 0) return i + 1;
-    } else if (depth == 0 && (c == ',')) {
-      return i;
-    }
-  }
-  return i;
-}
-
-size_t find_key(const std::string& s, const char* key, size_t from = 0, size_t to = std::string::npos) {
-  const std::string k = std::string("\"") + key + "\"";
-  for (size_t p = s.find(k, from); p != std::string::npos && p < to; p = s.find(k, p + 1)) {
-    size_t i = p + k.size();
-    while (i < s.size() && is_space(s[i])) i++;
-    if (i < s.size() && s[i] == ':') {
-      i++;
-      while (i < s.size() && is_space(s[i])) i++;
-      return i;
-    }
-  }
-  return std::string::npos;
-}
 
 bool starts(const std::string& t, size_t i, const char* w) {
   const size_t n = std::strlen(w);
@@ -328,21 +223,14 @@ int store_ram_mb(const std::string& html) {
 
 bool store_art_parse(uint32_t appid, const std::string& json, StoreArt& out) {
   out = StoreArt();
-  const size_t resp = find_key(json, "response");
-  if (resp == std::string::npos || !starts(json, resp, "{")) return false;
-  size_t b = resp;
-  const size_t end = skip_value(json, b);
-  if (end <= b || end > json.size() || json[end - 1] != '}') return false;
-  size_t last = json.size();
-  while (last > end && is_space(json[last - 1])) last--;
-  if (last == end || json[last - 1] != '}') return false;
-  const size_t assets = find_key(json, "assets", resp, end);
-  if (assets == std::string::npos || !starts(json, assets, "{")) return true;
-  const size_t aend = skip_value(json, assets);
+  Json root;
+  if (!json_parse(json, root) || root["response"].type != Json::Obj) return false;
+  const Json& items = root["response"]["store_items"];
+  if (items.kids.empty()) return true;
+  const Json& assets = items.kids[0]["assets"];
   auto path = [&](const char* key) -> std::string {
-    size_t i = find_key(json, key, assets, aend);
-    std::string f;
-    if (i == std::string::npos || !read_string(json, i, f) || f.empty() || f.size() > 200) return "";
+    const std::string& f = assets[key].str;
+    if (assets[key].type != Json::Str || f.empty() || f.size() > 200) return "";
     for (char c : f)   // it goes into a request line
       if (!is_digit(c) && !is_alpha(c) && c != '.' && c != '_' && c != '-' && c != '/') return "";
     if (f[0] == '/' || f.find("..") != std::string::npos) return "";
@@ -357,34 +245,20 @@ bool store_art_parse(uint32_t appid, const std::string& json, StoreArt& out) {
 bool store_parse(uint32_t appid, const std::string& json, StoreInfo& out) {
   out = StoreInfo();
   out.appid = appid;
-  const size_t ok = find_key(json, "success");
-  if (ok == std::string::npos) return false;
-  if (!starts(json, ok, "true")) return starts(json, ok, "false");
+  Json root;
+  if (!json_parse(json, root)) return false;
+  const Json& app = root[std::to_string(appid).c_str()];
+  if (app["success"].type != Json::Bool) return false;
+  if (!app["success"].is_true()) return true;
   out.listed = true;
-  const size_t data = find_key(json, "data");
-  if (data == std::string::npos) return true;
-  const size_t g = find_key(json, "genres", data);
-  if (g != std::string::npos && g < json.size() && json[g] == '[') {
-    const size_t end = skip_value(json, g);
-    for (size_t d = find_key(json, "description", g, end); d != std::string::npos && d < end;
-         d = find_key(json, "description", d, end)) {
-      std::string name;
-      size_t i = d;
-      if (!read_string(json, i, name)) break;
+  const Json& data = app["data"];
+  for (const Json& g : data["genres"].kids) {
+    std::string name = g["description"].str;
       for (char& c : name)
         if (c == '|' || uint8_t(c) < 0x20) c = ' ';
       if (!name.empty() && name.size() <= 64 && store_text_ok(name) && out.genres.size() < 16) out.genres.push_back(name);
-      d = i;
     }
-  }
-  const size_t req = find_key(json, "pc_requirements", data);
-  if (req != std::string::npos && req < json.size() && json[req] == '{') {
-    const size_t end = skip_value(json, req);
-    const size_t m = find_key(json, "minimum", req, end);
-    std::string html;
-    size_t i = m;
-    if (m != std::string::npos && read_string(json, i, html)) out.ram_mb = store_ram_mb(html);
-  }
+  out.ram_mb = store_ram_mb(data["pc_requirements"]["minimum"].str);   // [] when the page has none
   return true;
 }
 
@@ -444,10 +318,11 @@ bool collection_parse(const std::string& key, const std::string& json, UserColle
   out = UserCollection();
   static const char kPrefix[] = "user-collections.";
   if (key.compare(0, sizeof kPrefix - 1, kPrefix) != 0 || key.size() == sizeof kPrefix - 1) return false;
-  if (json.empty() || json[0] != '{') return false;
-  if (find_key(json, "filterSpec") != std::string::npos) return false;   // dynamic, only Steam's client can evaluate its rules
-  size_t i = find_key(json, "name");
-  if (i == std::string::npos || !read_string(json, i, out.name)) return false;
+  Json root;
+  if (!json_parse(json, root) || root.type != Json::Obj) return false;
+  if (root["filterSpec"]) return false;   // dynamic, only Steam's client can evaluate its rules
+  if (root["name"].type != Json::Str) return false;
+  out.name = root["name"].str;
   for (char& c : out.name)
     if (uint8_t(c) < 0x20) c = ' ';
   while (!out.name.empty() && out.name.back() == ' ') out.name.pop_back();
@@ -456,25 +331,18 @@ bool collection_parse(const std::string& key, const std::string& json, UserColle
   out.id = key.substr(sizeof kPrefix - 1);
   if (out.id.size() > 64 || !store_text_ok(out.id) || out.id.find('\t') != std::string::npos) return false;
   auto ids = [&](const char* k, std::vector<uint32_t>& v) -> bool {
-    size_t p = find_key(json, k);
-    if (p == std::string::npos) return true;
-    if (p >= json.size() || json[p] != '[') return false;
-    for (p++; p < json.size() && json[p] != ']';) {
-      if (is_space(json[p]) || json[p] == ',') {
-        p++;
-        continue;
-      }
-      size_t e = p;
-      while (e < json.size() && is_digit(json[e])) e++;
+    const Json& list = root[k];
+    if (!list) return true;
+    if (list.type != Json::Arr) return false;
+    for (const Json& n : list.kids) {
       uint32_t a = 0;
-      if (!parse_u32(json.data() + p, json.data() + e, a)) return false;
+      if (n.type != Json::Num || !parse_u32(n.str.data(), n.str.data() + n.str.size(), a)) return false;
       if (a && v.size() < 200000) v.push_back(a);
-      p = e;
     }
-    return p < json.size();
+    return true;
   };
   std::vector<uint32_t> removed;
-  if (find_key(json, "added") == std::string::npos) return false;
+  if (!root["added"]) return false;
   if (!ids("added", out.apps) || !ids("removed", removed)) return false;
   for (uint32_t r : removed)
     for (size_t k = 0; k < out.apps.size();)

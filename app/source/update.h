@@ -1,4 +1,4 @@
-// The running NRO can't be overwritten because romfs reads from it. The new one waits in steamgrator/update/ until
+// The running NRO can't be replaced, so the new one waits in steamgrator/update/ until the app closes or starts again.
 // the app leaves or starts again.
 // Packages are applied in order and version.txt is written after each one, so an interrupted update resumes.
 #pragma once
@@ -54,7 +54,7 @@ bool path_allowed(const std::string& rel);
 // Returns the status, -1 on a transport error. The sink returns false to stop.
 using Sink = std::function<bool(const uint8_t* p, size_t n)>;
 int http_fetch(const std::string& url, uint64_t offset, const Sink& sink, std::string& err, bool* resumed = nullptr,
-               int64_t* length = nullptr, const std::atomic<bool>* cancel = nullptr);
+               int64_t* length = nullptr, const std::atomic<bool>* cancel = nullptr, uint64_t limit = 0);
 
 }  // namespace upd
 
@@ -82,5 +82,5 @@ void update_apply();
 bool update_running();
 void update_shutdown();   // it resumes next time
 std::string update_installed_version();
-// Call before romfsInit or after romfsExit. A file that can't be moved is deleted, or every start would retry it.
+// Call before romfsInit or after romfsExit.
 bool update_swap_nro(const std::string& root, const char* self, std::string& msg);

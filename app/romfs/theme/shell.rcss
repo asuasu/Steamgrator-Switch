@@ -1,6 +1,4 @@
-/* RCSS is not CSS: no default styles, one font-family name, border is "width colour".
- * rgba(), % border-radius, cubic-bezier() and fit-content are errors.
- * No transforms, box-shadow or filters, the CPU renderer can't draw them. */
+/* RCSS is not CSS: rgba(), % border-radius, transforms, box-shadow and filters don't work here. */
 body, div { display: block; }
 body { font-family: sg; font-size: 20px; color: #ffffff; background-color: #2d2d2d;
        width: 1280px; height: 720px; margin: 0; }
@@ -68,7 +66,7 @@ span { display: inline; }
 #qr-url { margin-top: 6px; font-size: 20px; color: #00c3e3; }
 #login-msg { margin-top: 22px; font-size: 21px; color: #1fd17a; }
 
-/* grid-clip hides the extra row needed for smooth scrolling. Keep #grid's top in px, other units force a relayout. */
+/* grid-clip hides the extra row used for smooth scrolling. Keep #grid's top in px. */
 #grid-clip { position: absolute; left: 72px; top: 0px; width: 1168px; height: 516px; overflow: hidden; clip: always; }
 #grid { position: absolute; left: 8px; top: 8px; width: 1152px; height: 512px; }
 .card { float: left; position: relative; width: 160px; height: 240px; margin-right: 32px; margin-bottom: 20px;
@@ -225,6 +223,8 @@ span { display: inline; }
 #upd-ver { height: 34px; line-height: 34px; font-size: 22px; color: #00c3e3; white-space: nowrap; overflow: hidden; }
 #upd-text { margin-top: 12px; height: 72px; line-height: 24px; font-size: 18px; color: #e6e6e6; overflow: hidden; }
 #upd-size { margin-top: 10px; font-size: 16px; color: #9a9a9a; }
+#upd.small #upd-box { top: 250px; height: 124px; }
+#upd.small #upd-text { display: none; }
 #upd-bar { display: none; margin-top: 14px; width: 692px; height: 14px; border-radius: 7px; background-color: #4a4a4a; }
 #upd-bar.show { display: block; }
 #upd-fill { width: 0px; height: 14px; border-radius: 7px; background-color: #00c3e3; }

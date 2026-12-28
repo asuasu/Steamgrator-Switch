@@ -1,3 +1,4 @@
+// Valve KeyValues: text (VDF) and binary parsers into a small tree. Values are kept as strings.
 #pragma once
 #include <cstdint>
 #include <cctype>
@@ -8,12 +9,12 @@
 struct Kv {
   std::string name, value;
   std::vector<Kv> kids;
-  bool is_obj = false;   // an empty object and an empty value both have no kids
+  bool is_obj = false;   // written as { ... } (an empty object and an empty value both have no kids)
   const Kv* get(const char* n) const {
     for (const Kv& k : kids) if (strcasecmp_(k.name, n)) return &k;
     return nullptr;
   }
-  // "common/name"
+  // path lookup, e.g. find("common/name")
   const Kv* find(const std::string& path) const {
     const Kv* cur = this; size_t i = 0;
     while (cur && i <= path.size()) {
@@ -31,7 +32,7 @@ struct Kv {
   }
 };
 
-// Advances p. Returns false on malformed input.
+// Binary KV (type-tagged). Returns false on malformed input. `p` advances. Parses children of one object until the end marker.
 inline bool kv_parse_binary_obj(const uint8_t*& p, const uint8_t* e, Kv& out, int depth = 0) {
   if (depth > 64) return false;
   while (p < e) {
@@ -51,7 +52,7 @@ inline bool kv_parse_binary_obj(const uint8_t*& p, const uint8_t* e, Kv& out, in
   return true;
 }
 
-// Root is a nameless Kv with the top-level pairs.
+// Text VDF: "key" "value" / "key" { ... }; // comments. Root returned as a nameless Kv holding the top-level pairs.
 inline bool kv_parse_text(const char* s, size_t n, Kv& root) {
   struct P {
     const char* s; size_t n, i = 0;
@@ -96,7 +97,8 @@ inline bool kv_parse_text(const char* s, size_t n, Kv& root) {
   return p.obj(root, 0);
 }
 
-// Keeps Steam's own layout and escaping, or Steam won't read the file back.
+// Text VDF in Steam's own layout (tabs, "key"\t\t"value", braces on their own lines), escaping what kv_parse_text
+// unescapes, so parse -> write keeps a file Steam reads (appmanifest .acf: LauncherPath carries doubled backslashes).
 inline void kv_write_text(const Kv& k, std::string& out, int depth = 0) {
   auto q = [&](const std::string& s) {
     out += '"';
@@ -116,7 +118,7 @@ inline void kv_write_text(const Kv& k, std::string& out, int depth = 0) {
   out += tabs; out += "}\n";
 }
 
-// Created when missing.
+// The child `name` of `parent` (case-insensitive like Kv::get), created at the end when missing.
 inline Kv& kv_child(Kv& parent, const char* name) {
   for (Kv& c : parent.kids) {
     if (c.name.size() != std::strlen(name)) continue;
@@ -126,5 +128,5 @@ inline Kv& kv_child(Kv& parent, const char* name) {
   }
   parent.kids.push_back(Kv());
   parent.kids.back().name = name;
-  return parent.kids.back();
+  return parent.kids.back();   // a value; set is_obj or add kids to make it an object
 }

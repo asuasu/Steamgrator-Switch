@@ -1,4 +1,4 @@
-// The core's http_request opens a new connection per request, and on the console the TLS handshake is most of a
+// Keeps the connection open, the TLS handshake is most of a cover's time. One per thread.
 // cover's time.
 // Not thread-safe, use one per thread.
 #pragma once

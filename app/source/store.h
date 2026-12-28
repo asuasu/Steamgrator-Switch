@@ -1,4 +1,4 @@
-// Input comes from the network and the SD, so nothing here may crash on garbage: it just becomes unknown.
+// Comes from the network and the SD, bad input must not crash.
 #pragma once
 #include <cstdint>
 #include <string>

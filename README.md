@@ -8,6 +8,8 @@ What is in this repository:
 | Folder | What it is |
 | --- | --- |
 | `app/` | The console app (`steamgrator.nro`), as source code |
+| `plugin/` | The optional kaiHEN plugin that keeps one Steam sign-in for the app and the games, built into the app |
+| `modules/` | How the optional Windows components are packed. The lists the app downloads are in the [`data`](https://github.com/marcussacana/Steamgrator-Switch/tree/data) branch |
 | `steamgrator/` | The Steam part, already compiled: `lib/libsteamcore.a` for the app, and the DLLs in `steamclient/`, which serve the games |
 | `proxy/` | The PC program: takes the console to Steam and offers the games installed on the PC |
 | `wine/` | Valve's Wine with our port to the Switch 2, which runs the Windows games: source code, in [a repository of its own](../../../Steamgrator-Wine) (Git submodule) |
@@ -19,9 +21,14 @@ the homebrew menu lists only Steamgrator.
 
 To compile, see [BUILDING.md](BUILDING.md).
 
+## Recommended game settings
+
+When [`profiles/profiles.ini`](https://github.com/marcussacana/Steamgrator-Switch/blob/data/profiles/profiles.ini) in the `data` branch has the game, its settings show **Recommended** among the profiles. To share yours, open a pull
+request to that branch with a section for the game: the file's first lines say how.
+
 ## License
 
-The app (`app/`), the proxy (`proxy/`) and the build scripts are open source, under the [MIT license](LICENSE). It does not
+The app (`app/`), the plugin (`plugin/`), the proxy (`proxy/`) and the build scripts are open source, under the [MIT license](LICENSE). It does not
 cover the precompiled files in `steamgrator/`, whose source code is not public, nor Wine, which is under the LGPL. Licenses of
 what comes along: [LICENSES.md](LICENSES.md).
 

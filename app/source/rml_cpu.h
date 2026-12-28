@@ -48,7 +48,7 @@ class CpuRenderer : public UiRenderer, public Rml::RenderInterface {
   int target_stride_ = 0;
 };
 
-// Log lines are capped, a warning per frame once made every frame take 1.5 s on the SD.
+// Capped, a warning per frame made everything slow on the SD.
 class CpuSystemInterface : public Rml::SystemInterface {
  public:
   void (*log)(const char* line) = nullptr;

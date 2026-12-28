@@ -1,4 +1,4 @@
-// Synced right before a game starts because the system usually kills games on exit, leaving no time to upload.
+// Synced before a game starts, there is no time to upload when it closes.
 #pragma once
 #include <functional>
 #include <string>
@@ -15,7 +15,9 @@ class SaveSync {
   enum class Result { Ok, Conflict, Failed, Stopped };
   Result run(sc_session& s, uint64_t steamid, uint32_t appid, AutoCloudChoice choice, const std::function<void()>& beat);
   void report(Result r, uint32_t appid);
+  void after_game(sc_session& s, uint64_t steamid, const std::function<void()>& beat);
   std::string name_of(uint32_t appid);
 
   Shared& sh;
+  bool after_game_done = false;
 };

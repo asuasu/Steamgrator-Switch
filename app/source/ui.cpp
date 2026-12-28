@@ -1,5 +1,7 @@
 // Only the rows on screen exist in the document, so big libraries cost the same as small ones.
 #include "ui.h"
+#include "session.h"
+#include "settings.h"
 #include <RmlUi/Core.h>
 #include <algorithm>
 #include <cctype>
@@ -10,12 +12,15 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <memory>
 #include <string>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 #include "i18n.h"
+#include "modules.h"
+#include "profiles.h"
 #include "qr.h"
 #include "render.h"
 #include "rml_cpu.h"
@@ -129,7 +134,7 @@ body { font-family: sg; font-size: 20px; color: #ffffff; background-color: #2d2d
 <div id="start"><div data-i18n="launch.starting"></div><div id="start-name"></div></div>
 </body></rml>)RML";
 
-enum class Upd { Off, Checking, Ask, Working, Failed };
+enum class Upd { Off, Checking, Ask, Working, Failed, Plugin, Saving, Module };
 enum class Screen { None, Busy, Login, Library, Detail, Settings, Error, Ach };
 
 struct AchIconEntry {
@@ -264,7 +269,10 @@ struct View {
   bool launch_pc = false;
   uint32_t launch_req = 0;
   bool restart_req = false;
-  int update_gen = -1;
+  bool plugin_starting = false;
+  uint32_t leaving = 0;
+  bool leaving_hidden = false;
+  int update_gen = -1, module_gen = -1;
   Upd upd = Upd::Off;
   double upd_t = 0;
   uint32_t confirm_delete = 0;
@@ -359,7 +367,8 @@ struct AppLines {
   const std::string& get(uint32_t appid);
   void set(uint32_t appid, std::string text);
 };
-AppLines g_args{kArgsFile, kArgsMax, {}}, g_exe{kExeFile, 400, {}};
+// Modules whose signatures were already looked for in the game, so a new one in the list is still offered.
+AppLines g_args{kArgsFile, kArgsMax, {}}, g_exe{kExeFile, 400, {}}, g_scanned{SG_DIR "/launch_modules.txt", 400, {}};
 
 const std::string& AppLines::get(uint32_t appid) {
   if (!loaded) {
@@ -417,57 +426,57 @@ bool same_path(const std::string& a, const std::string& b) {   // Windows paths 
   return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
 }
 
-// wine/horizon/src/horizon_accel.c reads these files, keep the options, values and defaults in sync.
-// Files without "lender=" or "fex.SMCChecks=" use what the profile used to set, on both sides.
-// GuestNullChecks, CooperativeSuspend and SMCChecks=mtrack are left out on purpose: the Switch 2 can't catch faults.
+// Keep in sync with wine/horizon/src/horizon_accel.c, which reads these files. Options that need memory
+// faults are left out on purpose.
 struct OptValue { const char* v; const char* label; };
 struct FexOpt {
   const char* key;
   std::vector<OptValue> values;
-  const char* preset[3];   // safe, fast, fastest
+  const char* preset[4];   // safe, fast, fastest, unsafe
   bool needs_tso;
   bool in_preset = true;   // false: kept when the profile changes
   const char* prefix = "fex.";
   bool names_preset = true;   // in_preset only. false: changing it doesn't make the profile "custom", and profiles leave it alone
 };
 const std::vector<OptValue> kOnOff = {{"1", "val.on"}, {"0", "val.off"}};
-enum { kOptTSO, kOptVectorTSO, kOptMemcpyTSO, kOptHalfBarrier, kOptVolatile, kOptX87, kOptMultiblock, kOptMaxInst,
-       kOptSMC, kOptL2, kOptL1, kOptBackpatch, kOptABIFlags, kOptHud, kOptCompilers, kOptGpuMem,
-       kOptLazyReserve, kOptExtReserve, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptCorner };
+enum { kOptTSO, kOptVectorTSO, kOptMemcpyTSO, kOptVolatile, kOptX87, kOptMultiblock, kOptMaxInst,
+       kOptSMC, kOptL2, kOptL1, kOptABIFlags, kOptHud, kOptCompilers, kOptGpuMem,
+       kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptCorner, kOptParallelWake, kOptNullChecks };
 const std::vector<FexOpt> kFexOpts = {
-    {"TSOEnabled", kOnOff, {"1", "1", "0"}, false},
-    {"VectorTSOEnabled", kOnOff, {"1", "0", "0"}, true},
-    {"MemcpySetTSOEnabled", kOnOff, {"1", "0", "0"}, true},
-    {"HalfBarrierTSOEnabled", kOnOff, {"1", "1", "1"}, true},
-    {"VolatileMetadata", kOnOff, {"1", "1", "1"}, true},
-    {"X87ReducedPrecision", kOnOff, {"0", "0", "1"}, false},
-    {"Multiblock", kOnOff, {"1", "1", "1"}, false},
+    {"TSOEnabled", kOnOff, {"1", "1", "1", "0"}, false},
+    {"VectorTSOEnabled", kOnOff, {"1", "0", "0", "0"}, true},
+    {"MemcpySetTSOEnabled", kOnOff, {"1", "0", "0", "0"}, true},
+    {"VolatileMetadata", kOnOff, {"1", "1", "1", "1"}, false},
+    {"X87ReducedPrecision", kOnOff, {"0", "0", "1", "1"}, false},
+    {"Multiblock", kOnOff, {"1", "1", "1", "1"}, false},
     {"MaxInst", {{"500", "500"}, {"1000", "1000"}, {"2000", "2000"}, {"5000", "5000"}, {"10000", "10000"}},
-     {"5000", "5000", "5000"}, false},
+     {"5000", "5000", "5000", "5000"}, false},
     // On the "Compatibility" page, but the profiles set it too.
     {"SMCChecks",
      {{"wximage", "opt.SMCChecks.v.wximage"}, {"wxfull", "opt.SMCChecks.v.wxfull"}, {"full", "opt.SMCChecks.v.full"},
       {"none", "opt.SMCChecks.v.none"}},
-     {"wxfull", "wximage", "wximage"}, false},
-    {"DisableL2Cache", {{"1", "val.off"}, {"0", "val.on"}}, {"1", "1", "1"}, false},
-    {"DynamicL1Cache", kOnOff, {"1", "1", "1"}, false},
-    {"TSOBackpatchPadding", kOnOff, {"1", "0", "0"}, true},
-    {"ABILocalFlags", kOnOff, {"0", "1", "1"}, false},
-    {"hud", {{"off", "val.off"}, {"fps", "FPS"}, {"full", "opt.hud.v.full"}}, {"off", "off", "off"}, false, false, "dxvk."},
-    {"compilers", {{"1", "1"}, {"2", "2"}, {"3", "3"}, {"4", "4"}}, {"2", "2", "2"}, false, false, "dxvk."},
+     {"wxfull", "wximage", "wximage", "wximage"}, false},
+    {"DisableL2Cache", {{"1", "val.off"}, {"0", "val.on"}}, {"1", "1", "1", "1"}, false},
+    {"DynamicL1Cache", kOnOff, {"1", "1", "1", "1"}, false},
+    {"ABILocalFlags", kOnOff, {"0", "1", "1", "1"}, false},
+    {"hud", {{"off", "val.off"}, {"fps", "FPS"}, {"full", "opt.hud.v.full"}}, {"off", "off", "off", "off"}, false, false, "dxvk."},
+    {"compilers", {{"1", "1"}, {"2", "2"}, {"3", "3"}, {"4", "4"}}, {"2", "2", "2", "2"}, false, false, "dxvk."},
     {"gpu_memory", {{"auto", "val.auto"}, {"1024", "1 GB"}, {"2048", "2 GB"}, {"3072", "3 GB"}, {"4096", "4 GB"}},
-     {"2048", "2048", "2048"}, false, false, "dxvk."},
-    {"lazy_reserve", kOnOff, {"1", "1", "1"}, false, false, "mem."},
-    {"extended_reserve", kOnOff, {"0", "0", "0"}, false, false, "mem."},   // Unreal 5 needs 96 GB of address space
-    {"video_pool", kOnOff, {"1", "1", "1"}, false, false, "mem."},   // video frames from the game's pool, not Wine's 1 GB
-    // Shared D3D11 textures never work here, so decoded video goes through RAM like on a PC with no hardware decoder.
-    {"system_memory", kOnOff, {"1", "0", "0"}, false, true, "video.", false},
+     {"2048", "2048", "2048", "2048"}, false, false, "dxvk."},
+    {"lazy_reserve", kOnOff, {"1", "1", "1", "1"}, false, false, "mem."},
+    {"extended_reserve", kOnOff, {"0", "0", "0", "0"}, false, false, "mem."},   // Unreal 5 needs 96 GB of address space
+    {"parallel_programs", kOnOff, {"0", "0", "0", "0"}, false, false, "launch."},   // SG_PROCESSES in wine.nro
+    {"video_pool", kOnOff, {"1", "1", "1", "1"}, false, false, "mem."},   // video frames from the game's pool, not Wine's 1 GB
+    // Shared D3D11 textures don't work here, so the video goes through RAM.
+    {"system_memory", kOnOff, {"1", "0", "0", "0"}, false, true, "video.", false},
     {"CallRetStackKB", {{"4096", "4 MB"}, {"2048", "2 MB"}, {"1024", "1 MB"}, {"512", "512 KB"}, {"256", "256 KB"}},
-     {"4096", "2048", "2048"}, false, true, "fex.", false},
-    {"kernel_stack_kb", {{"1024", "1 MB"}, {"512", "512 KB"}, {"256", "256 KB"}}, {"1024", "512", "512"}, false, true,
+     {"4096", "2048", "2048", "2048"}, false, true, "fex.", false},
+    {"kernel_stack_kb", {{"1024", "1 MB"}, {"512", "512 KB"}, {"256", "256 KB"}}, {"1024", "512", "512", "512"}, false, true,
      "mem.", false},
     {"corner", {{"tl", "opt.corner.v.tl"}, {"tr", "opt.corner.v.tr"}, {"bl", "opt.corner.v.bl"}, {"br", "opt.corner.v.br"}},
-     {"br", "br", "br"}, false, false, "overlay."},
+     {"br", "br", "br", "br"}, false, false, "overlay."},
+    {"parallel_wake", kOnOff, {"0", "0", "1", "1"}, false, true, "sync.", false},
+    {"GuestNullChecks", kOnOff, {"1", "1", "1", "0"}, false},
 };
 std::string opt_text(const FexOpt& o, const char* part) {
   return tr((std::string("opt.") + o.key + "." + part).c_str());
@@ -477,7 +486,7 @@ const char* value_label(const OptValue& v) {
 }
 struct FexCat { const char* id; std::vector<int> opts; };
 const std::vector<FexCat> kFexCats = {
-    {"tso", {kOptTSO, kOptVectorTSO, kOptMemcpyTSO, kOptHalfBarrier, kOptBackpatch, kOptVolatile}},
+    {"tso", {kOptTSO, kOptVectorTSO, kOptMemcpyTSO, kOptVolatile}},
     {"x87", {kOptX87}},
     {"jit", {kOptMultiblock, kOptMaxInst, kOptABIFlags}},
     {"cache", {kOptL2, kOptL1}},
@@ -485,11 +494,11 @@ const std::vector<FexCat> kFexCats = {
 };
 std::string cat_name(int c) { return tr((std::string("cat.") + kFexCats[size_t(c)].id).c_str()); }
 std::string cat_desc(int c) { return tr((std::string("cat.") + kFexCats[size_t(c)].id + ".desc").c_str()); }
-// Shown after the lender's three rows. Profiles only set SMCChecks and the compatible video mode.
-const std::vector<int> kCompatOpts = {kOptLazyReserve, kOptExtReserve, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptSMC, kOptGpuMem};
+// Shown after the lender's three rows.
+const std::vector<int> kCompatOpts = {kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptParallelWake, kOptSMC, kOptNullChecks, kOptGpuMem};
 // legacy_lender is for old files without a "lender=" line.
 struct FexPreset { const char* key; bool legacy_lender; };
-constexpr FexPreset kPresets[] = {{"safe", false}, {"fast", true}, {"fastest", true}};
+constexpr FexPreset kPresets[] = {{"safe", false}, {"fast", true}, {"fastest", true}, {"unsafe", true}};
 std::string preset_name(int p) { return tr((std::string("preset.") + kPresets[p].key).c_str()); }
 std::string preset_desc(int p) { return tr((std::string("preset.") + kPresets[p].key + ".desc").c_str()); }
 constexpr int kNumPresets = int(sizeof kPresets / sizeof kPresets[0]);
@@ -503,6 +512,11 @@ void toast_info(const std::string& msg);
 bool g_lender = true, g_set_loaded = false, g_set_saved = true;
 uint32_t g_set_loaded_for = 0;
 bool g_game_own = false;
+using SettingLines = std::vector<std::pair<std::string, std::string>>;
+SettingLines g_shared;   // of V.set_appid, read when its settings open so a new cache can't move the rows
+std::vector<Module> g_offered;   // same
+std::map<std::string, int> g_mod_have;   // installed versions, the pages ask every frame
+std::vector<std::string> g_mods;   // turned on
 // The middle is the safest, a game died with the lender taking from the top.
 struct LenderPos { const char* key; const char* label; };
 constexpr LenderPos kLenderPos[] = {{"start", "lender_pos.start"}, {"middle", "lender_pos.middle"}, {"end", "lender_pos.end"}};
@@ -520,31 +534,24 @@ std::string lender_max_label(int mb) {
 }
 
 bool g_offline_start = sg_offline_mode();
-
-// Never guessed, games without stated requirements get no tag.
-const char* const kRamWarnFile = SG_DIR "/ram_warn.txt";
 const int kRamWarnSteps[] = {0, 4, 6, 8};
 constexpr int kRamWarnDefault = 4;
 int g_ram_warn = -1;   // -1: not read yet
 int ram_warn_gb() {
   if (g_ram_warn < 0) {
     g_ram_warn = kRamWarnDefault;
-    if (FILE* f = std::fopen(kRamWarnFile, "rb")) {
-      int v = 0;
-      if (std::fscanf(f, "%d", &v) == 1)
+    const std::string v = setting("ram_warning");
         for (int k : kRamWarnSteps)
-          if (k == v) g_ram_warn = v;
-      std::fclose(f);
-    }
+      if (v == std::to_string(k)) g_ram_warn = k;
   }
   return g_ram_warn;
 }
 
-enum class SetRow { Own, Profile, Lender, LenderPos, LenderMax, Launch, Args, MainExe, Exe, Offline, CloudSync, RamWarn, Language, GameLanguage, Compat, Advanced,
+enum class SetRow { Own, Profile, Modules, Module, Lender, LenderPos, LenderMax, Launch, Args, MainExe, Exe, Offline, CloudSync, SessionPlugin, RamWarn, Language, GameLanguage, Compat, Advanced,
                     Restore, Update, Category, Option };
 struct SetRowRef { SetRow kind; int idx; };
 constexpr int kPageMain = 0, kPageAdvanced = 1, kPageCompat = 2, kPageCat = 3;
-constexpr int kPageLaunch = 100, kPageExe = 101;
+constexpr int kPageLaunch = 100, kPageExe = 101, kPageModules = 102;
 bool page_is_cat(int page) { return page >= kPageCat && page < kPageLaunch; }
 constexpr bool kDefaultLender = true;   // it only lends once the console runs out of memory
 
@@ -640,8 +647,10 @@ std::vector<SetRowRef> settings_rows(int page) {
     if (V.set_appid) r.push_back({SetRow::Own, 0});
     r.push_back({SetRow::Profile, 0});
     r.push_back({V.set_appid ? SetRow::Launch : SetRow::Args, 0});
+    if (V.set_appid && !g_offered.empty()) r.push_back({SetRow::Modules, 0});
     if (!V.set_appid) r.push_back({SetRow::Offline, 0});
     if (!V.set_appid) r.push_back({SetRow::CloudSync, 0});
+    if (!V.set_appid && session_plugin_state() != SessionPlugin::Unavailable) r.push_back({SetRow::SessionPlugin, 0});
     if (!V.set_appid) r.push_back({SetRow::RamWarn, 0});
     r.push_back({V.set_appid ? SetRow::GameLanguage : SetRow::Language, 0});
     r.push_back({SetRow::Option, kOptCorner});
@@ -652,6 +661,8 @@ std::vector<SetRowRef> settings_rows(int page) {
   } else if (page == kPageLaunch) {
     r.push_back({SetRow::Args, 0});
     r.push_back({SetRow::MainExe, 0});
+  } else if (page == kPageModules) {
+    for (size_t i = 0; i < g_offered.size(); ++i) r.push_back({SetRow::Module, int(i)});
   } else if (page == kPageExe) {
     r.push_back({SetRow::Exe, -1});
     if (V.exe_for == V.set_appid)
@@ -730,7 +741,7 @@ int changed_compat() {
   return n;
 }
 
-bool settings_at_defaults() { return !changed_compat() && !changed_options(-1) && g_opt[kOptCorner] == row_default(kOptCorner); }
+bool settings_at_defaults() { return g_mods.empty() && !changed_compat() && !changed_options(-1) && g_opt[kOptCorner] == row_default(kOptCorner); }
 
 void settings_defaults() {
   g_opt.clear();
@@ -738,6 +749,40 @@ void settings_defaults() {
   g_lender = kDefaultLender;
   g_lender_pos = kDefaultLenderPos;
   g_lender_max = kDefaultLenderMax;
+  g_mods.clear();
+}
+
+void settings_from(const SettingLines& kv);
+
+// "Recommended": the shared settings, chosen like a profile.
+struct SettingState { int preset; bool custom; std::vector<int> opt; bool lender; int pos, max; std::vector<std::string> mods; };
+SettingState settings_state() { return {g_preset, g_custom, g_opt, g_lender, g_lender_pos, g_lender_max, g_mods}; }
+void settings_put(const SettingState& s) {
+  g_preset = s.preset, g_custom = s.custom, g_opt = s.opt, g_lender = s.lender, g_lender_pos = s.pos, g_lender_max = s.max, g_mods = s.mods;
+}
+bool g_recommended = false;
+std::unique_ptr<SettingState> g_before;   // what Recommended replaced, so going past it changes nothing
+bool has_recommended() { return V.set_appid && !g_shared.empty(); }
+bool hand_changed() { return g_custom && !g_recommended; }
+
+// The HUD and its corner are the player's taste, not the game's needs. Modules stay unless the shared settings name some.
+void settings_replace(const SettingLines& kv) {
+  const int hud = g_opt[kOptHud], corner = g_opt[kOptCorner];
+  const std::vector<std::string> mods = g_mods;
+  settings_defaults();
+  g_mods = mods;
+  settings_from(kv);
+  g_opt[kOptHud] = hud;
+  g_opt[kOptCorner] = corner;
+}
+
+bool matches_recommended() {
+  if (!has_recommended()) return false;
+  const SettingState now = settings_state();
+  settings_replace(g_shared);
+  const SettingState want = settings_state();
+  settings_put(now);
+  return now.opt == want.opt && now.lender == want.lender && now.pos == want.pos && now.max == want.max && now.mods == want.mods;
 }
 
 void settings_load() {
@@ -746,10 +791,14 @@ void settings_load() {
   g_set_loaded_for = V.set_appid;
   g_game_own = V.set_appid && game_has_own(V.set_appid);
   settings_defaults();
+  g_before.reset();
   FILE* f = std::fopen(g_game_own ? game_settings_path(V.set_appid).c_str() : kPresetFile, "r");
-  if (!f) return;
-  std::vector<std::pair<std::string, std::string>> kv;
-  char line[160];
+  if (!f) {
+    g_recommended = matches_recommended();
+    return;
+  }
+  SettingLines kv;
+  char line[1024];
   while (std::fgets(line, sizeof line, f)) {
     std::string s(line);
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
@@ -757,6 +806,12 @@ void settings_load() {
     if (eq != std::string::npos) kv.emplace_back(s.substr(0, eq), s.substr(eq + 1));
   }
   std::fclose(f);
+  settings_from(kv);
+  g_recommended = matches_recommended();
+}
+
+// On top of the defaults. Unknown keys and values are ignored.
+void settings_from(const SettingLines& kv) {
   int legacy = kDefaultPreset;   // same fallback as wine.nro
   for (auto& [k, v] : kv)
     if (k == "preset")
@@ -774,11 +829,12 @@ void settings_load() {
     if (old_stacks && ((k == "fex.CallRetStackKB" && v == "4096") || (k == "mem.kernel_stack_kb" && v == "1024"))) continue;
     if (old_lender_pos && k == "lender_pos" && v == "middle") continue;
     if (k == "lender") g_lender = v != "off";
+    if (k == "modules") g_mods = module_ids(v);
     if (k == "lender_pos")   // same fallback as wine.nro
       for (int i = 0; i < kNumLenderPos; ++i)
         if (v == kLenderPos[i].key) g_lender_pos = i;
     if (k == "lender_max_mb") {   // same rounding as wine.nro
-      int mb = std::atoi(v.c_str());
+      int mb = std::clamp(std::atoi(v.c_str()), 0, kLenderMaxTop);
       mb = (mb + kLenderMaxStep / 2) / kLenderMaxStep * kLenderMaxStep;
       g_lender_max = mb < kLenderMaxStep ? kLenderMaxStep : mb > kLenderMaxTop ? kLenderMaxTop : mb;
     }
@@ -791,6 +847,8 @@ void settings_load() {
 }
 
 void settings_save() {
+  g_before.reset();
+  g_recommended = matches_recommended();
   mkdir(SG_DIR "/wine", 0777);
   if (V.set_appid) mkdir(SG_DIR "/wine/games", 0777);
   const std::string path = V.set_appid ? game_settings_path(V.set_appid) : std::string(kPresetFile);
@@ -801,6 +859,7 @@ void settings_save() {
                       g_lender ? "on" : "off", kLenderPos[g_lender_pos].key, g_lender_max) > 0;
     for (size_t i = 0; i < kFexOpts.size(); ++i)
       ok &= std::fprintf(f, "%s%s=%s\n", kFexOpts[i].prefix, kFexOpts[i].key, kFexOpts[i].values[size_t(g_opt[i])].v) > 0;
+    if (V.set_appid && !g_mods.empty()) ok &= std::fprintf(f, "modules=%s\n", module_list(g_mods).c_str()) > 0;
     ok &= std::fclose(f) == 0;
     if (ok) { std::remove(path.c_str()); ok = std::rename(tmp.c_str(), path.c_str()) == 0; }
     if (!ok) std::remove(tmp.c_str());
@@ -808,6 +867,84 @@ void settings_save() {
   if (!ok) toast_error(trf("err.save_failed", {path}));
   g_set_saved = ok;
   if (ok && V.set_appid) g_game_own = g_own_cache[V.set_appid] = true;
+}
+
+bool module_on(const std::string& id) { return std::find(g_mods.begin(), g_mods.end(), id) != g_mods.end(); }
+
+void modules_look() {
+  g_mod_have.clear();
+  for (const Module& m : g_offered) g_mod_have[m.id] = module_installed(m.id);
+}
+
+void modules_fetch() {
+  for (const Module& m : g_offered) {
+    if (!module_on(m.id) || g_mod_have[m.id] >= m.version) continue;
+    if (V.offline) toast_error(trf("launch.module.offline", {m.name}));
+    else if (!module_install(m)) toast_error(tr("launch.updating"));
+    else continue;
+    return;
+  }
+}
+
+void module_toggle(const Module& m) {
+  if (module_on(m.id)) {
+    g_mods.erase(std::find(g_mods.begin(), g_mods.end(), m.id));
+    module_cancel(m.id);
+    for (const Module& o : g_offered)
+      if (module_on(o.id) && std::find(o.needs.begin(), o.needs.end(), m.id) != o.needs.end()) {
+        g_mods.erase(std::find(g_mods.begin(), g_mods.end(), o.id));
+        toast_info(trf("msg.module_needs", {o.name, m.name}));
+      }
+  } else {
+    std::vector<std::string> want = g_mods;
+    want.insert(want.begin(), m.id);   // the first one wins a conflict
+    const std::vector<std::string> before = g_mods;
+    g_mods = modules_resolve(want, g_offered);
+    for (const Module& o : g_offered)
+      if (!module_on(o.id) && std::find(before.begin(), before.end(), o.id) != before.end())
+        toast_info(trf("msg.module_conflict", {o.name, m.name}));
+  }
+  settings_save();
+  modules_fetch();
+}
+
+void modules_turn_on(uint32_t appid, const std::vector<std::string>& ids, const std::vector<Module>& offered) {
+  const uint32_t open = V.set_appid;
+  auto look_at = [](uint32_t id) {
+    V.set_appid = id;
+    g_set_loaded = false;
+    settings_load();
+  };
+  look_at(appid);
+  std::vector<std::string> want = g_mods;
+  want.insert(want.end(), ids.begin(), ids.end());
+  g_mods = modules_resolve(want, offered);
+  settings_save();
+  look_at(open);
+}
+
+void module_delete(const Module& m) {
+  if (!module_remove(m.id)) toast_error(trf("msg.module_kept", {m.name}));
+  else if (module_on(m.id)) module_toggle(m);   // or it would come back at the next launch
+  modules_look();
+}
+
+void choose_profile(int step) {
+  const int n = kNumPresets + has_recommended();   // Recommended comes last
+  const int p = hand_changed() ? (step > 0 ? g_preset : (g_preset + n - 1) % n)
+                               : ((g_recommended ? kNumPresets : g_preset) + n + step) % n;
+  std::unique_ptr<SettingState> before;
+  if (p == kNumPresets) {
+    before = std::make_unique<SettingState>(settings_state());
+    settings_replace(g_shared);   // its modules download when the game opens
+  } else {
+    if (g_before) settings_put(*g_before);
+    else if (g_recommended) settings_replace({});
+    apply_preset(p);
+  }
+  settings_save();
+  g_before = std::move(before);
+  g_recommended = p == kNumPresets;   // a profile may have the same values
 }
 
 void settings_use_global() {
@@ -820,6 +957,17 @@ void settings_use_global() {
 
 void store_groups_changed();
 
+void choose_session_plugin(bool on) {
+  const bool ok = session_plugin_set(on);
+  V.pending_log = std::string("ui: session plugin: ") + (on ? "install" : "no") + (ok ? "" : " (failed)");
+  if (!ok) toast_error(tr("plugin.failed"));
+  V.plugin_starting = ok && on && session_plugin_launch();
+  if (ok && on && !V.plugin_starting) {
+    V.pending_log += " (not started: " + session_plugin_detail() + ")";
+    toast_info(tr("plugin.installed"));
+  }
+}
+
 bool settings_change(SetRowRef r, int step) {
   switch (r.kind) {
     case SetRow::Own:
@@ -827,9 +975,9 @@ bool settings_change(SetRowRef r, int step) {
       else settings_save();
       return true;
     case SetRow::Profile:
-      apply_preset(g_custom ? (step > 0 ? g_preset : (g_preset + kNumPresets - 1) % kNumPresets)
-                            : (g_preset + kNumPresets + step) % kNumPresets);
-      break;
+      choose_profile(step);
+      return true;
+    case SetRow::Module: module_toggle(g_offered[size_t(r.idx)]); return true;
     case SetRow::Lender: g_lender = !g_lender; break;
     case SetRow::LenderPos: g_lender_pos = (g_lender_pos + kNumLenderPos + step) % kNumLenderPos; break;
     case SetRow::LenderMax: {
@@ -843,10 +991,7 @@ bool settings_change(SetRowRef r, int step) {
       int i = 0;
       while (i < n - 1 && kRamWarnSteps[i] != ram_warn_gb()) i++;
       i = std::clamp(i + step, 0, n - 1);
-      FILE* f = std::fopen(kRamWarnFile, "wb");
-      bool ok = f && std::fprintf(f, "%d\n", kRamWarnSteps[i]) > 0;
-      if (f) ok = std::fclose(f) == 0 && ok;
-      if (!ok) toast_error(trf("err.save_failed", {kRamWarnFile}));
+      if (!set_setting("ram_warning", std::to_string(kRamWarnSteps[i]))) toast_error(trf("err.save_failed", {SG_SETTINGS_FILE}));
       g_ram_warn = kRamWarnSteps[i];
       store_groups_changed();
       return true;
@@ -874,13 +1019,16 @@ bool settings_change(SetRowRef r, int step) {
       return true;
     }
     case SetRow::CloudSync:
-      if (!sg_set_cloud_sync(!sg_cloud_sync())) toast_error(trf("err.save_failed", {SG_CLOUD_FILE}));
+      if (!sg_set_cloud_sync(!sg_cloud_sync())) toast_error(trf("err.save_failed", {SG_SETTINGS_FILE}));
+      return true;
+    case SetRow::SessionPlugin:
+      choose_session_plugin(session_plugin_state() != SessionPlugin::On);
       return true;
     case SetRow::Offline: {
       const bool on = !g_offline_start;
       const bool ok = sg_set_offline_mode(on);
       if (ok) g_offline_start = on;
-      else toast_error(trf("err.save_failed", {SG_OFFLINE_FILE}));
+      else toast_error(trf("err.save_failed", {SG_SETTINGS_FILE}));
       return true;
     }
     case SetRow::Option: {
@@ -1671,6 +1819,7 @@ void sync(Shared& sh) {
     V.persona = sh.persona;
     V.saved_accounts = sh.saved_accounts;
     V.saves = sh.save_conflicts;
+    V.leaving = sh.save_leaving;
     V.dirty = true;
   }
   if (sh.session_gen != V.seen_session_gen) {
@@ -1832,16 +1981,28 @@ void sync(Shared& sh) {
   }
 }
 
-std::string hint(const char* btn, const std::string& text, bool wide = false) {
-  static const struct { const char* label; uint32_t b; } kTap[] = {
-      {"A", kBtnA}, {"B", kBtnB}, {"X", kBtnX}, {"Y", kBtnY}, {"+", kBtnPlus}, {"-", kBtnMinus}, {"L R", kBtnR}, {"Esq Dir", kBtnRight},
-      {"ZR", kBtnZR}, {"ZL", kBtnZL}};
-  uint32_t b = 0;
-  for (const auto& t : kTap)
-    if (!std::strcmp(t.label, btn)) b = t.b;
-  const std::string shown = !std::strcmp(btn, "Cima Baixo") ? tr("btn.updown") : !std::strcmp(btn, "Esq Dir") ? tr("btn.leftright") : btn;
-  return "<div class=\"hint\" data-btn=\"" + std::to_string(b) + "\"><span class=\"btn" + (wide ? " wide" : "") + "\">" +
-         esc(shown) + "</span>" + esc(text) + "</div>";
+enum class Key { A, B, X, Y, Plus, Minus, L, R, LR, ZL, ZR, UpDown, LeftRight };
+
+std::string hint(Key key, const std::string& text, bool wide = false) {
+  const char* label = "";
+  uint32_t tap = 0;   // what touching the hint presses, 0 = nothing
+  switch (key) {
+    case Key::A: label = "A"; tap = kBtnA; break;
+    case Key::B: label = "B"; tap = kBtnB; break;
+    case Key::X: label = "X"; tap = kBtnX; break;
+    case Key::Y: label = "Y"; tap = kBtnY; break;
+    case Key::Plus: label = "+"; tap = kBtnPlus; break;
+    case Key::Minus: label = "-"; tap = kBtnMinus; break;
+    case Key::L: label = "L"; tap = kBtnL; break;
+    case Key::R: label = "R"; tap = kBtnR; break;
+    case Key::LR: label = "L R"; tap = kBtnR; break;
+    case Key::ZL: label = "ZL"; tap = kBtnZL; break;
+    case Key::ZR: label = "ZR"; tap = kBtnZR; break;
+    case Key::UpDown: label = tr("btn.updown"); break;
+    case Key::LeftRight: label = tr("btn.leftright"); tap = kBtnRight; break;
+  }
+  return "<div class=\"hint\" data-btn=\"" + std::to_string(tap) + "\"><span class=\"btn" + (wide ? " wide" : "") + "\">" +
+         esc(label) + "</span>" + esc(text) + "</div>";
 }
 
 const char* net_status(const char*& cls) {
@@ -2084,7 +2245,7 @@ void acct_activate(Shared& sh) {
     case AcctRow::Mode: {
       const bool on = !acct_is_offline();
       if (sg_offline_mode() != on && !sg_set_offline_mode(on)) {
-        toast_error(trf("err.save_failed", {SG_OFFLINE_FILE}));
+        toast_error(trf("err.save_failed", {SG_SETTINGS_FILE}));
         break;
       }
       g_offline_start = on;
@@ -2194,7 +2355,7 @@ std::string save_side(uint64_t when, uint64_t size) {
   return s + fmt_size(size);
 }
 constexpr double kUpdateWait = 6.0;   // seconds
-bool upd_open() { return V.upd == Upd::Ask || V.upd == Upd::Working || V.upd == Upd::Failed; }
+bool upd_open() { return V.upd == Upd::Ask || V.upd == Upd::Working || V.upd == Upd::Failed || V.upd >= Upd::Plugin; }
 void upd_set(Upd to) {
   if (V.upd == to) return;
   V.upd = to;
@@ -2203,9 +2364,83 @@ void upd_set(Upd to) {
 }
 void upd_leave(Shared& sh) {
   upd_set(Upd::Off);
+  set_class("upd", "show", false);
+  set_class("upd", "small", false);
   sh.hold_login = false;
 }
+bool popup_allowed() {
+  return !V.offline && !V.starting && !V.acct_open && !V.filter_open && !save_open() && pick_screen() == Screen::Library && el("upd-title");
+}
+void offer_session_plugin() {
+  if (session_plugin_state() != SessionPlugin::Ask || !popup_allowed()) return;
+  upd_set(Upd::Plugin);
+  interrupt_motion();
+}
+void update_leaving_popup(Shared& sh) {
+  if (!V.leaving) V.leaving_hidden = false;
+  if (V.upd == Upd::Off && V.leaving && !V.leaving_hidden && popup_allowed()) {
+    upd_set(Upd::Saving);
+    interrupt_motion();
+  }
+  if (V.upd != Upd::Saving) return;
+  if (!V.leaving) return upd_leave(sh);
+  const AppEntry* a = find_app(V.leaving);
+  set_class("upd", "show", true);
+  set_class("upd-bar", "show", false);
+  set_text("upd-title", tr("save.leaving.title"));
+  set_text("upd-ver", a ? a->name : std::to_string(V.leaving));
+  set_text("upd-text", tr("save.leaving.text"));
+  set_text("upd-size", "");
+}
+void draw_plugin_popup() {
+  set_class("upd", "show", true);
+  set_class("upd-bar", "show", false);
+  set_text("upd-title", tr("plugin.title"));
+  set_text("upd-ver", tr("plugin.optional"));
+  set_text("upd-text", tr("desc.session_plugin"));
+  set_text("upd-size", tr("plugin.note"));
+}
+struct Recommend {
+  uint32_t appid = 0;
+  std::vector<Module> mods;        // looked for
+  std::vector<std::string> found;
+  double t = 0;
+  bool skip = false;
+} g_rec;
+void recommend_done() {
+  std::vector<std::string> seen = module_ids(g_scanned.get(g_rec.appid));
+  for (const Module& m : g_rec.mods) seen.push_back(m.id);
+  g_scanned.set(g_rec.appid, module_list(module_ids(module_list(seen))));
+}
+void draw_module_popup() {
+  std::string names;
+  uint64_t size = 0;
+  for (const Module& m : g_rec.mods) {
+    if (std::find(g_rec.found.begin(), g_rec.found.end(), m.id) == g_rec.found.end()) continue;
+    names += (names.empty() ? "" : ", ") + m.name;
+    if (!module_installed(m.id)) size += m.size;
+  }
+  set_class("upd", "show", true);
+  set_class("upd", "small", true);
+  set_class("upd-bar", "show", false);
+  set_text("upd-title", tr("module.ask.title"));
+  set_text("upd-ver", names);
+  set_text("upd-size", size ? trf("upd.size", {update_mb(size)}) : "");
+}
+void update_plugin_start() {
+  if (!V.plugin_starting) return;
+  const PluginStart r = session_plugin_launch_poll();
+  if (r == PluginStart::Working) return;
+  V.plugin_starting = false;
+  logf("ui: session plugin: %s (%s)", r == PluginStart::Running ? "running" : "did not start", session_plugin_detail().c_str());
+  toast_info(r == PluginStart::Running ? tr("plugin.running") : tr("plugin.installed"));
+}
 void update_start_update(Shared& sh) {
+  update_leaving_popup(sh);
+  if (V.upd == Upd::Saving) return;
+  if (V.upd == Upd::Off) offer_session_plugin();
+  if (V.upd == Upd::Plugin) return draw_plugin_popup();
+  if (V.upd == Upd::Module) return draw_module_popup();
   if (V.upd == Upd::Off) return;
   const UpdateStatus u = update_status();
   if (V.upd == Upd::Checking) {
@@ -2252,7 +2487,26 @@ void update_start_update(Shared& sh) {
 // Needs sh.mu.
 void upd_input(Shared& sh, uint32_t down) {
   if (V.upd == Upd::Working || now_s() - V.upd_t < kSaveGuard) return;   // meant for the previous screen
-  if (down & kBtnB) {
+  if (V.upd == Upd::Plugin) {
+    if (!(down & (kBtnA | kBtnB))) return;
+    upd_leave(sh);
+    choose_session_plugin((down & kBtnB) == 0);
+  } else if (V.upd == Upd::Module) {
+    if (!(down & (kBtnA | kBtnB))) return;
+    const bool yes = (down & kBtnB) == 0;
+    upd_leave(sh);
+    if (yes) modules_turn_on(g_rec.appid, g_rec.found, g_rec.mods);
+    recommend_done();
+    V.pending_log = "ui: modules " + std::to_string(g_rec.appid) + ": " + module_list(g_rec.found) + (yes ? ": turn on" : ": play without");
+    V.launch_req = g_rec.appid;
+    V.play_unsynced = true;   // the saves were just compared
+  } else if (V.upd == Upd::Saving) {
+    if (!(down & (kBtnA | kBtnB))) return;
+    V.leaving_hidden = true;
+    if (down & kBtnB) sh.save_leaving_stop = sh.save_leaving != 0;
+    V.pending_log = (down & kBtnB) ? "ui: saves after the game: cancel" : "ui: saves after the game: hide";
+    upd_leave(sh);
+  } else if (down & kBtnB) {
     V.pending_log = "ui: update: not now";
     upd_leave(sh);
   } else if ((down & kBtnA) && !update_running()) {
@@ -2667,11 +2921,12 @@ std::string page_title(int page) {
   if (page == kPageAdvanced) return tr("page.advanced");
   if (page == kPageCompat) return tr("page.compat");
   if (page == kPageLaunch) return tr("row.launch");
+  if (page == kPageModules) return tr("row.modules");
   if (page == kPageExe) return tr("row.main_exe");
   return cat_name(page - kPageCat);
 }
 
-std::string profile_name() { return g_custom ? tr("preset.custom") : preset_name(g_preset); }
+std::string profile_name() { return g_recommended ? tr("preset.shared") : g_custom ? tr("preset.custom") : preset_name(g_preset); }
 
 std::string count_changed(int n) {
   return n == 0 ? tr("count.default") : n == 1 ? tr("count.one") : trf("count.many", {std::to_string(n)});
@@ -2727,11 +2982,12 @@ void update_settings() {
   const bool chip = V.set_page == kPageAdvanced || page_is_cat(V.set_page);
   set_text("set-profile", chip ? trf("set.profile_chip", {profile_name()}) : "");
   set_class("set-profile", "show", chip);
-  set_class("set-profile", "custom", g_custom);
+  set_class("set-profile", "custom", hand_changed());
 
   std::string html;
   for (int i = V.set_view; i < std::min(n, V.set_view + V.set_built); ++i) {
     const SetRowRef& r = rows[size_t(i)];
+    const bool confirm = V.set_confirm && V.set_sel == i;
     std::string label, value, cls;
     switch (r.kind) {
       case SetRow::Own:
@@ -2740,8 +2996,27 @@ void update_settings() {
         break;
       case SetRow::Profile:
         label = tr("row.profile");
-        value = "&lt; " + mark(profile_name(), !g_custom && g_preset == kDefaultPreset) + " &gt;";
+        value = "&lt; " + mark(profile_name(), !g_recommended && !g_custom && g_preset == kDefaultPreset) + " &gt;";
         break;
+      case SetRow::Modules: {
+        const int c = int(g_mods.size());
+        label = tr("row.modules");
+        value = mark(c ? trf("row.modules.on", {std::to_string(c)}) : std::string(tr("val.none")), c == 0) + " &gt;";
+        cls = " link";
+        break;
+      }
+      case SetRow::Module: {
+        const Module& m = g_offered[size_t(r.idx)];
+        const bool on = module_on(m.id);
+        const UpdateStatus u = module_status();
+        std::string v = tr(on ? "val.on" : "val.off");
+        if (module_busy(m.id)) v = u.step_version == m.id && u.state == UpdateStatus::Working ? update_pct(u) + "%" : std::string(tr("row.modules.queued"));
+        else if (!g_mod_have[m.id] && m.size) v += "  ·  " + update_mb(m.size) + " MB";
+        label = m.name;
+        value = confirm ? esc(tr("row.restore.confirm")) : "&lt; " + mark(v, !on) + " &gt;";
+        cls = confirm ? " confirm" : "";
+        break;
+      }
       case SetRow::Lender:
         label = tr("row.lender");
         value = "&lt; " + mark(tr(g_lender ? "val.on" : "val.off"), g_lender == kDefaultLender) + " &gt;";
@@ -2802,6 +3077,12 @@ void update_settings() {
         label = tr("row.cloud_sync");
         value = "&lt; " + mark(tr(sg_cloud_sync() ? "val.on" : "val.off"), sg_cloud_sync()) + " &gt;";
         break;
+      case SetRow::SessionPlugin: {
+        const bool on = session_plugin_state() == SessionPlugin::On;
+        label = tr("row.session_plugin");
+        value = "&lt; " + mark(tr(on ? "val.on" : "val.off"), !on) + " &gt;";
+        break;
+      }
       case SetRow::Language:
         label = tr("row.language");
         value = "&lt; " + mark(language_choice_label(i18n_choice()), i18n_choice() < 0) + " &gt;";
@@ -2819,13 +3100,13 @@ void update_settings() {
         break;
       case SetRow::Advanced:
         label = tr("row.advanced");
-        value = mark(g_custom ? tr("row.advanced.custom") : tr("row.advanced.profile"), !g_custom) + " &gt;";
+        value = mark(hand_changed() ? tr("row.advanced.custom") : tr("row.advanced.profile"), !hand_changed()) + " &gt;";
         cls = " link";
         break;
       case SetRow::Restore:
         label = tr("row.restore");
-        value = esc(V.set_confirm ? tr("row.restore.confirm") : settings_at_defaults() ? tr("row.restore.done") : "");
-        cls = V.set_confirm ? " act confirm" : " act";
+        value = esc(confirm ? tr("row.restore.confirm") : settings_at_defaults() ? tr("row.restore.done") : "");
+        cls = confirm ? " act confirm" : " act";
         break;
       case SetRow::Update:
         label = tr("row.update");
@@ -2857,8 +3138,9 @@ void update_settings() {
   std::string desc, meta;
   switch (s.kind) {
     case SetRow::Profile:
-      desc = g_custom ? std::string(tr("desc.profile.custom")) : preset_desc(g_preset);
-      meta = meta_default(preset_name(kDefaultPreset), !g_custom && g_preset == kDefaultPreset);
+      desc = g_recommended ? std::string(tr("preset.shared.desc")) : g_custom ? std::string(tr("desc.profile.custom")) : preset_desc(g_preset);
+      meta = has_recommended() && !g_recommended ? esc(tr("meta.recommended"))
+                                                 : meta_default(preset_name(kDefaultPreset), !g_recommended && !g_custom && g_preset == kDefaultPreset);
       break;
     case SetRow::Lender:
       desc = tr("desc.lender");
@@ -2875,6 +3157,17 @@ void update_settings() {
       if (!g_lender) meta = warn_then(tr("warn.lender_off"), meta);
       break;
     case SetRow::Own: desc = tr("desc.own"); break;
+    case SetRow::Modules: desc = tr("desc.modules"); break;
+    case SetRow::Module: {
+      const Module& m = g_offered[size_t(s.idx)];
+      const UpdateStatus u = module_status();
+      if (V.set_confirm) meta = esc(tr("meta.module.delete"));
+      else if (u.step_version == m.id && u.state == UpdateStatus::Working)
+        meta = esc(trf(u.phase == UpdateStatus::Download ? "meta.update.download"
+                       : u.phase == UpdateStatus::Verify ? "meta.update.verify" : "meta.update.apply", {update_mb(u.done), update_mb(u.total)}));
+      else if (u.step_version == m.id && u.state == UpdateStatus::Failed) meta = warn_then(trf(u.error_key.c_str(), {u.error_detail}), "");
+      break;
+    }
     case SetRow::Args: {
       const std::string& a = args_of(V.set_appid);
       desc = V.set_appid ? tr("desc.args.game") : tr("desc.args.all");
@@ -2911,9 +3204,12 @@ void update_settings() {
       desc = tr("desc.cloud_sync");
       meta = meta_default(tr("val.on"), sg_cloud_sync());
       break;
+    case SetRow::SessionPlugin:
+      desc = tr("desc.session_plugin");
+      break;
     case SetRow::Language:
       desc = tr("desc.language");
-      if (!g_lang_saved) meta = warn_then(trf("err.save_failed", {SG_DIR "/language.txt"}), "");
+      if (!g_lang_saved) meta = warn_then(trf("err.save_failed", {SG_SETTINGS_FILE}), "");
       break;
     case SetRow::GameLanguage: {
       // Must match what main.cpp does at launch.
@@ -2943,11 +3239,19 @@ void update_settings() {
     }
   }
   set_text("set-desc", desc);
-  const UpdateStatus us = update_status();
-  const bool bar = s.kind == SetRow::Update && us.state == UpdateStatus::Working;
+  const bool mod = s.kind == SetRow::Module;
+  const UpdateStatus us = mod ? module_status() : update_status();
+  const bool bar = (mod ? us.step_version == g_offered[size_t(s.idx)].id : s.kind == SetRow::Update) && us.state == UpdateStatus::Working;
   set_class("set-prog", "show", bar);
   if (bar) set_bar("set-prog-fill", us.total ? std::min(100.0, double(us.done) * 100.0 / double(us.total)) : 0.0);
   set_rml("set-meta", meta);
+}
+
+bool module_deletable(const std::vector<SetRowRef>& rows) {
+  const SetRowRef& r = rows[size_t(std::clamp(V.set_sel, 0, int(rows.size()) - 1))];
+  if (r.kind != SetRow::Module) return false;
+  const std::string& id = g_offered[size_t(r.idx)].id;
+  return g_mod_have[id] && !module_busy(id);
 }
 
 // Older themes on the SD don't have the page.
@@ -2956,67 +3260,70 @@ bool ach_offered() { return el("scr-ach") != nullptr; }
 void update_hints(Screen s) {
   std::string h;
   if (upd_open()) {
-    if (V.upd == Upd::Ask) h = hint("A", tr("hint.update.apply")) + hint("B", tr("upd.later"));
-    if (V.upd == Upd::Failed) h = hint("A", tr("hint.retry")) + hint("B", tr("upd.later"));
-    set_rml("hints", h + hint("+", tr("hint.exit")));
+    if (V.upd == Upd::Ask) h = hint(Key::A, tr("hint.update.apply")) + hint(Key::B, tr("upd.later"));
+    if (V.upd == Upd::Failed) h = hint(Key::A, tr("hint.retry")) + hint(Key::B, tr("upd.later"));
+    if (V.upd == Upd::Plugin) h = hint(Key::A, tr("hint.install")) + hint(Key::B, tr("plugin.no"));
+    if (V.upd == Upd::Module) h = hint(Key::A, tr("module.ask.yes")) + hint(Key::B, tr("module.ask.no"));
+    if (V.upd == Upd::Saving) h = hint(Key::A, tr("hint.hide")) + hint(Key::B, tr("hint.cancel"));
+    set_rml("hints", h + hint(Key::Plus, tr("hint.exit")));
     return;
   }
   if (save_open()) {
-    set_rml("hints", hint("Cima Baixo", tr("hint.choose"), true) + hint("A", tr("hint.confirm")) + hint("B", tr("save.later")) +
-                         hint("+", tr("hint.exit")));
+    set_rml("hints", hint(Key::UpDown, tr("hint.choose"), true) + hint(Key::A, tr("hint.confirm")) + hint(Key::B, tr("save.later")) +
+                         hint(Key::Plus, tr("hint.exit")));
     return;
   }
   if (V.acct_open) {
-    h = hint("Cima Baixo", tr("hint.choose"), true) + hint("A", tr("hint.open")) +
-        hint("B", tr(V.acct_page == 1 && !V.account.empty() ? "hint.back" : "hint.filter_close")) + hint("+", tr("hint.exit"));
-    if (V.acct_confirm) h = hint("A", tr("acct.logout")) + hint("B", tr("hint.cancel")) + hint("+", tr("hint.exit"));
+    h = hint(Key::UpDown, tr("hint.choose"), true) + hint(Key::A, tr("hint.open")) +
+        hint(Key::B, tr(V.acct_page == 1 && !V.account.empty() ? "hint.back" : "hint.filter_close")) + hint(Key::Plus, tr("hint.exit"));
+    if (V.acct_confirm) h = hint(Key::A, tr("acct.logout")) + hint(Key::B, tr("hint.cancel")) + hint(Key::Plus, tr("hint.exit"));
     set_rml("hints", h);
     return;
   }
   switch (s) {
     case Screen::Login:
-      h = hint("B", tr("hint.new_qr")) + (V.saved_accounts.empty() || V.switching ? "" : hint("ZL", tr("acct.accounts"), true)) +
-          hint("+", tr("hint.exit"));
+      h = hint(Key::B, tr("hint.new_qr")) + (V.saved_accounts.empty() || V.switching ? "" : hint(Key::ZL, tr("acct.accounts"), true)) +
+          hint(Key::Plus, tr("hint.exit"));
       break;
     case Screen::Library:
       if (V.filter_open) {
-        h = hint("A", tr("hint.filter_toggle")) + (V.filters.empty() ? "" : hint("X", tr("hint.filter_clear"))) +
-            hint("B", tr("hint.filter_close")) + hint("+", tr("hint.exit"));
+        h = hint(Key::A, tr("hint.filter_toggle")) + (V.filters.empty() ? "" : hint(Key::X, tr("hint.filter_clear"))) +
+            hint(Key::B, tr("hint.filter_close")) + hint(Key::Plus, tr("hint.exit"));
         break;
       }
-      h = hint("A", tr("hint.details")) + hint("ZL", tr("hint.account"), true) + hint("L R", tr("hint.group"), true) +
-          hint("ZR", V.filters.empty() ? std::string(tr("hint.filters")) : trf("hint.filters_n", {std::to_string(V.filters.size())}), true) +
-          hint("Y", tr("hint.search")) + hint("-", tr("hint.settings"));
+      h = hint(Key::A, tr("hint.details")) + hint(Key::ZL, tr("hint.account"), true) + hint(Key::LR, tr("hint.group"), true) +
+          hint(Key::ZR, V.filters.empty() ? std::string(tr("hint.filters")) : trf("hint.filters_n", {std::to_string(V.filters.size())}), true) +
+          hint(Key::Y, tr("hint.search")) + hint(Key::Minus, tr("hint.settings"));
       if (!V.apps.empty()) {
         int st = dl_state(V.apps[size_t(V.sel)].appid);
-        if (st == kDlQueued) h += hint("X", tr("hint.dequeue"));
-        if (st == kDlInterrupted) h += hint("X", tr("hint.resume"));
+        if (st == kDlQueued) h += hint(Key::X, tr("hint.dequeue"));
+        if (st == kDlInterrupted) h += hint(Key::X, tr("hint.resume"));
       }
-      h += (!V.search.empty() ? hint("B", tr("hint.clear_search")) : g_toasts.empty() ? "" : hint("B", tr("hint.clear_toast"))) +
-           hint("+", tr("hint.exit"));
+      h += (!V.search.empty() ? hint(Key::B, tr("hint.clear_search")) : g_toasts.empty() ? "" : hint(Key::B, tr("hint.clear_toast"))) +
+           hint(Key::Plus, tr("hint.exit"));
       break;
     case Screen::Detail: {
       const AppEntry* a = find_app(V.detail_appid);
       bool inst = a && a->installed;
       int st = dl_state(V.detail_appid);
       const char* back = tr("hint.back");
-      const std::string ach = ach_offered() ? hint("ZR", tr("hint.achievements"), true) : "";
-      if (st == kDlRunning) h = (V.cancelling ? "" : hint("X", tr("hint.cancel_download"))) + ach + hint("B", back);
-      else if (V.deleting) h = hint("B", back);
-      else if (V.confirm_delete == V.detail_appid) h = hint("A", tr("hint.delete")) + hint("B", tr("hint.keep"));
-      else if (st == kDlQueued) h = hint("A", tr("hint.dequeue")) + ach + hint("B", back);
+      const std::string ach = ach_offered() ? hint(Key::ZR, tr("hint.achievements"), true) : "";
+      if (st == kDlRunning) h = (V.cancelling ? "" : hint(Key::X, tr("hint.cancel_download"))) + ach + hint(Key::B, back);
+      else if (V.deleting) h = hint(Key::B, back);
+      else if (V.confirm_delete == V.detail_appid) h = hint(Key::A, tr("hint.delete")) + hint(Key::B, tr("hint.keep"));
+      else if (st == kDlQueued) h = hint(Key::A, tr("hint.dequeue")) + ach + hint(Key::B, back);
       else if (inst && a->remote)
-        h = hint("A", tr("hint.pc_play")) + (on_pc(V.detail_appid) ? hint("L", tr("hint.pc_copy"), true) : "") + hint("X", tr("hint.install")) +
-            hint("Y", tr("hint.delete")) + ach + hint("B", back);
+        h = hint(Key::A, tr("hint.pc_play")) + (on_pc(V.detail_appid) ? hint(Key::L, tr("hint.pc_copy"), true) : "") + hint(Key::X, tr("hint.install")) +
+            hint(Key::Y, tr("hint.delete")) + ach + hint(Key::B, back);
       else if (inst)
-        h = hint("A", tr("hint.play")) + hint("X", st == kDlInterrupted ? tr("hint.resume_update") : tr("hint.verify")) +
-            hint("Y", tr("hint.delete")) + ach + hint("-", tr("hint.settings")) + hint("B", back);
+        h = hint(Key::A, tr("hint.play")) + hint(Key::X, st == kDlInterrupted ? tr("hint.resume_update") : tr("hint.verify")) +
+            hint(Key::Y, tr("hint.delete")) + ach + hint(Key::Minus, tr("hint.settings")) + hint(Key::B, back);
       else if (st == kDlInterrupted)
-        h = hint("A", tr("hint.resume")) + (on_pc(V.detail_appid) ? hint("L", tr("hint.pc_copy"), true) : "") + hint("Y", tr("hint.delete")) + ach + hint("B", back);
+        h = hint(Key::A, tr("hint.resume")) + (on_pc(V.detail_appid) ? hint(Key::L, tr("hint.pc_copy"), true) : "") + hint(Key::Y, tr("hint.delete")) + ach + hint(Key::B, back);
       else if (on_pc(V.detail_appid))
-        h = hint("A", tr("hint.install")) + hint("L", tr("hint.pc_copy"), true) + hint("R", tr("hint.pc_play"), true) + ach + hint("B", back);
-      else h = hint("A", tr("hint.install")) + ach + hint("-", tr("hint.settings")) + hint("B", back);
-      h += hint("+", tr("hint.exit"));
+        h = hint(Key::A, tr("hint.install")) + hint(Key::L, tr("hint.pc_copy"), true) + hint(Key::R, tr("hint.pc_play"), true) + ach + hint(Key::B, back);
+      else h = hint(Key::A, tr("hint.install")) + ach + hint(Key::Minus, tr("hint.settings")) + hint(Key::B, back);
+      h += hint(Key::Plus, tr("hint.exit"));
       break;
     }
     case Screen::Settings: {
@@ -3024,32 +3331,33 @@ void update_hints(Screen s) {
       const std::vector<SetRowRef> rows = settings_rows(V.set_page);
       const SetRow k = rows[size_t(std::clamp(V.set_sel, 0, int(rows.size()) - 1))].kind;
       if (V.set_confirm) {
-        h = hint("A", tr("hint.restore")) + hint("B", tr("hint.cancel"));
+        h = hint(Key::A, tr(k == SetRow::Module ? "hint.delete" : "hint.restore")) + hint(Key::B, tr("hint.cancel"));
       } else {
-        h = hint("Cima Baixo", tr("hint.choose"), true);
-        if (k == SetRow::Compat || k == SetRow::Advanced || k == SetRow::Category || k == SetRow::Launch || k == SetRow::MainExe) h += hint("A", tr("hint.open"));
-        else if (k == SetRow::Args) h += hint("A", tr("hint.edit"));
-        else if (k == SetRow::Exe) h += hint("A", tr("hint.confirm"));
-        else if (k == SetRow::Restore) h += hint("A", tr("hint.restore"));
+        h = hint(Key::UpDown, tr("hint.choose"), true);
+        if (k == SetRow::Compat || k == SetRow::Advanced || k == SetRow::Category || k == SetRow::Launch || k == SetRow::MainExe || k == SetRow::Modules) h += hint(Key::A, tr("hint.open"));
+        else if (k == SetRow::Args) h += hint(Key::A, tr("hint.edit"));
+        else if (k == SetRow::Exe) h += hint(Key::A, tr("hint.confirm"));
+        else if (k == SetRow::Restore) h += hint(Key::A, tr("hint.restore"));
         else if (k == SetRow::Update) {
-          if (const char* a = update_row_action()) h += hint("A", tr(a));
-        } else h += hint("Esq Dir", tr("hint.change"), true);
-        if (V.set_page == kPageCompat || page_is_cat(V.set_page)) h += hint("X", tr("row.restore"));
-        h += hint("B", tr("hint.back"));
+          if (const char* a = update_row_action()) h += hint(Key::A, tr(a));
+        } else h += hint(Key::LeftRight, tr("hint.change"), true);
+        if (V.set_page == kPageCompat || page_is_cat(V.set_page)) h += hint(Key::X, tr("row.restore"));
+        if (module_deletable(rows)) h += hint(Key::X, tr("hint.delete"));
+        h += hint(Key::B, tr("hint.back"));
       }
-      h += hint("+", tr("hint.exit"));
+      h += hint(Key::Plus, tr("hint.exit"));
       break;
     }
     case Screen::Ach:
-      h = (ach_can_retry() ? hint("A", tr("hint.retry")) : V.ach_rows.empty() ? "" : hint("Cima Baixo", tr("hint.choose"), true)) +
-          hint("B", tr("hint.back")) + hint("+", tr("hint.exit"));
+      h = (ach_can_retry() ? hint(Key::A, tr("hint.retry")) : V.ach_rows.empty() ? "" : hint(Key::UpDown, tr("hint.choose"), true)) +
+          hint(Key::B, tr("hint.back")) + hint(Key::Plus, tr("hint.exit"));
       break;
     case Screen::Error:
-      h = hint("A", tr("hint.retry")) + (V.offline ? "" : hint("X", tr("hint.pc_ip"))) + (V.offline ? "" : hint("Y", tr("hint.go_offline"))) +
-          (V.switching ? "" : hint("ZL", tr("hint.account"), true)) + hint("+", tr("hint.exit"));
+      h = hint(Key::A, tr("hint.retry")) + (V.offline ? "" : hint(Key::X, tr("hint.pc_ip"))) + (V.offline ? "" : hint(Key::Y, tr("hint.go_offline"))) +
+          (V.switching ? "" : hint(Key::ZL, tr("hint.account"), true)) + hint(Key::Plus, tr("hint.exit"));
       break;
-    case Screen::Busy: h = (V.phase == Phase::FindingPc ? hint("A", tr("hint.skip_pc")) + hint("X", tr("hint.pc_ip")) : "") + (V.offline ? "" : hint("Y", tr("hint.go_offline"))) + hint("+", tr("hint.exit")); break;
-    default: h = hint("+", tr("hint.exit")); break;
+    case Screen::Busy: h = (V.phase == Phase::FindingPc ? hint(Key::A, tr("hint.skip_pc")) + hint(Key::X, tr("hint.pc_ip")) : "") + (V.offline ? "" : hint(Key::Y, tr("hint.go_offline"))) + hint(Key::Plus, tr("hint.exit")); break;
+    default: h = hint(Key::Plus, tr("hint.exit")); break;
   }
   set_rml("hints", h);
 }
@@ -3329,6 +3637,17 @@ void ui_input(Shared& sh, uint32_t down, uint32_t rep) {
       if (down & kBtnMinus) {
         V.settings = true;
         V.set_appid = id;
+        g_shared = profile_for(id);
+        g_set_loaded = false;   // to compare with them
+        g_offered = modules_offered();
+        settings_load();
+        for (const std::string& id : g_mods)
+          if (std::none_of(g_offered.begin(), g_offered.end(), [&](const Module& m) { return m.id == id; })) {
+            Module gone;   // so it can be turned off
+            gone.id = gone.name = id;
+            g_offered.push_back(gone);
+          }
+        modules_look();
         V.set_page = kPageMain;
         V.set_confirm = false;
         V.set_sel = V.set_top = 0;
@@ -3382,7 +3701,7 @@ void ui_input(Shared& sh, uint32_t down, uint32_t rep) {
       V.dirty = true;
       // sh.mu is held and the log takes it too. ui_update writes it.
       auto logged = [] {
-        V.pending_log = std::string("ui: settings: ") + (g_custom ? "custom" : kPresets[g_preset].key) +
+        V.pending_log = std::string("ui: settings: ") + (g_recommended ? "recommended" : g_custom ? "custom" : kPresets[g_preset].key) +
                         ", lender " + (g_lender ? "on" : "off") + " " + kLenderPos[g_lender_pos].key +
                         (g_set_saved ? "" : " (not saved)");
       };
@@ -3394,7 +3713,9 @@ void ui_input(Shared& sh, uint32_t down, uint32_t rep) {
         if (!(down & ~uint32_t(kBtnPlus))) break;
         V.set_confirm = false;
         if (down & kBtnA) {
-          settings_restore_all();
+          const SetRowRef r = settings_rows(V.set_page)[size_t(V.set_sel)];
+          if (r.kind == SetRow::Module) module_delete(g_offered[size_t(r.idx)]);
+          else settings_restore_all();
           logged();
         }
         break;
@@ -3404,6 +3725,7 @@ void ui_input(Shared& sh, uint32_t down, uint32_t rep) {
         V.set_sel = V.set_page == kPageAdvanced ? main_row(SetRow::Advanced)
                     : V.set_page == kPageCompat ? main_row(SetRow::Compat)
                     : V.set_page == kPageLaunch ? main_row(SetRow::Launch)
+                    : V.set_page == kPageModules ? main_row(SetRow::Modules)
                     : V.set_page == kPageExe ? 1 : V.set_page - kPageCat;
         V.set_page = V.set_page == kPageExe ? kPageLaunch : page_is_cat(V.set_page) ? kPageAdvanced : kPageMain;
         V.set_top = 0;
@@ -3425,7 +3747,16 @@ void ui_input(Shared& sh, uint32_t down, uint32_t rep) {
         logged();
         break;
       }
+      if ((down & kBtnX) && module_deletable(rows)) {
+        V.set_confirm = true;
+        break;
+      }
       if (down & kBtnA) {
+        if (r.kind == SetRow::Modules) {
+          V.set_page = kPageModules;
+          V.set_sel = V.set_top = 0;
+          break;
+        }
         if (r.kind == SetRow::Compat || r.kind == SetRow::Advanced || r.kind == SetRow::Category) {
           V.set_page = r.kind == SetRow::Compat     ? kPageCompat
                        : r.kind == SetRow::Advanced ? kPageAdvanced
@@ -3448,6 +3779,7 @@ void ui_input(Shared& sh, uint32_t down, uint32_t rep) {
         if (r.kind == SetRow::Exe) {
           const std::string x = r.idx < 0 ? std::string() : V.exes[size_t(r.idx)];
           g_exe.set(V.set_appid, x);
+          if (!g_scanned.get(V.set_appid).empty()) g_scanned.set(V.set_appid, "");
           V.pending_log = "ui: executable of " + std::to_string(V.set_appid) + ": " + (x.empty() ? "Steam's" : x) + (g_exe.saved ? "" : " (not saved)");
           break;
         }
@@ -3469,7 +3801,7 @@ void ui_input(Shared& sh, uint32_t down, uint32_t rep) {
           break;
         }
       }
-      if (r.kind == SetRow::Update || r.kind == SetRow::Launch || r.kind == SetRow::Args || r.kind == SetRow::MainExe || r.kind == SetRow::Exe) break;
+      if (r.kind == SetRow::Update || r.kind == SetRow::Modules || r.kind == SetRow::Launch || r.kind == SetRow::Args || r.kind == SetRow::MainExe || r.kind == SetRow::Exe) break;
       int step = (rep & kBtnRight) || (down & kBtnA) ? 1 : (rep & kBtnLeft) ? -1 : 0;
       if (step && settings_change(r, step)) logged();
       break;
@@ -3523,6 +3855,12 @@ bool ui_update(Shared& sh) {
       V.update_gen = ug;
       V.dirty = true;
     }
+    const UpdateStatus m = module_status();
+    if (m.gen != V.module_gen) {
+      V.module_gen = m.gen;
+      if (m.state != UpdateStatus::Working) modules_look();
+      V.dirty = true;
+    }
   }
   if (s != V.screen) {
     if (V.screen != Screen::None) set_class(screen_id(V.screen), "show", false);
@@ -3555,6 +3893,7 @@ bool ui_update(Shared& sh) {
   update_account_menu();
   update_save_question();
   update_start_update(sh);
+  update_plugin_start();
   update_hints(s);
   update_toasts();
   update_starting();
@@ -3662,6 +4001,126 @@ void ui_set_args(uint32_t appid, const std::string& text) {
 std::string ui_game_settings(uint32_t appid) {
   g_own_cache.erase(appid);   // the file may have changed on the SD
   return game_has_own(appid) ? game_settings_path(appid) : std::string();
+}
+
+namespace {
+std::vector<Module> g_launch_offered;
+std::vector<std::string> g_launch_mods;   // of the game that starts
+
+void launch_mods(uint32_t appid) {
+  g_launch_offered = modules_offered();
+  g_launch_mods.clear();
+  FILE* f = std::fopen(ui_game_settings(appid).c_str(), "r");
+  if (!f) return;
+  char line[1024];
+  while (std::fgets(line, sizeof line, f))
+    if (std::strncmp(line, "modules=", 8) == 0) g_launch_mods = module_ids(std::string(line + 8, std::strcspn(line + 8, " \r\n")));
+  std::fclose(f);
+  g_launch_mods = modules_resolve(g_launch_mods, g_launch_offered);
+}
+}
+
+int ui_recommend_modules(Shared& sh, uint32_t appid, bool start) {
+  if (start) {
+    g_rec = Recommend();
+    if (V.upd != Upd::Off || !el("upd-title")) return 0;
+    launch_mods(appid);
+    const std::vector<std::string> seen = module_ids(g_scanned.get(appid));
+    const std::vector<Module> offered = modules_offered();
+    for (const Module& m : offered) {
+      auto in = [&](const std::vector<std::string>& v) { return std::find(v.begin(), v.end(), m.id) != v.end(); };
+      std::vector<std::string> with = g_launch_mods;
+      with.push_back(m.id);
+      if (m.signatures.empty() || in(seen) || in(g_launch_mods) || !in(modules_resolve(with, offered))) continue;
+      if (V.offline && !module_installed(m.id)) continue;
+      g_rec.mods.push_back(m);
+    }
+    if (g_rec.mods.empty()) return 0;
+    g_rec.appid = appid;
+    g_rec.t = now_s();
+    const AppEntry* a = find_app(appid);
+    set_text("start-title", tr("launch.module.scan"));
+    set_text("start-name", trf("launch.module.skip", {a ? a->name : ""}));
+    V.dirty = true;
+    std::lock_guard<std::mutex> l(sh.mu);
+    sh.scan_exe = ui_launch_exe(appid);
+    sh.scan_mods = g_rec.mods;
+    sh.scan_stop = false;
+    sh.scan_want = appid;
+    return 1;
+  }
+  if (!g_rec.appid) return 0;
+  bool ok = false;
+  {
+    std::lock_guard<std::mutex> l(sh.mu);
+    if (g_rec.skip || now_s() - g_rec.t > 30) {
+      sh.scan_stop = true;
+      sh.scan_want = 0;
+    } else if (sh.scan_want) {
+      return 1;
+    } else {
+      ok = !sh.scan_failed;
+      g_rec.found = modules_resolve(sh.scan_found, g_rec.mods);
+    }
+  }
+  if (ok && !g_rec.found.empty()) {
+    upd_set(Upd::Module);
+    interrupt_motion();
+    return -1;
+  }
+  if (ok) recommend_done();
+  ui_set_starting(appid);
+  ui_set_starting_title(tr("launch.starting"));
+  return 0;
+}
+
+int ui_prepare_modules(uint32_t appid, bool start, std::string& error) {
+  if (start) launch_mods(appid);
+  bool waited = !start;
+  for (const std::string& id : g_launch_mods) {
+    const Module* m = nullptr;
+    for (const Module& o : g_launch_offered)
+      if (o.id == id) m = &o;
+    const std::string name = m ? m->name : id;
+    if (start) {
+      const int have = module_installed(id);
+      if (have && (!m || have >= m->version)) continue;
+      const bool asked = m && !V.offline && module_install(*m);
+      if (asked || have) continue;   // an old one still works
+      error = m && !V.offline ? std::string(tr("launch.updating")) : trf(m ? "launch.module.offline" : "launch.module.unknown", {name});
+      ui_cancel_modules();
+      return -1;
+    }
+    if (module_busy(id)) {
+      const UpdateStatus u = module_status();
+      set_text("start-title", u.step_version == id ? trf("launch.module.wait", {update_pct(u)}) : std::string(tr("row.modules.queued")));
+      set_text("start-name", trf("launch.module.name", {name}));
+      V.dirty = true;
+      return 1;
+    }
+    if (module_installed(id)) continue;
+    const UpdateStatus u = module_status();
+    if (u.step_version == id && u.state == UpdateStatus::Failed)
+      error = trf("launch.module.failed", {name, trf(u.error_key.c_str(), {u.error_detail})});
+    ui_cancel_modules();
+    return -1;
+  }
+  if (!waited) return g_launch_mods.empty() ? 0 : 1;   // looks again now that all were asked for
+  if (!g_launch_mods.empty()) {
+    ui_set_starting(appid);
+    ui_set_starting_title(tr("launch.starting"));
+  }
+  return 0;
+}
+
+void ui_cancel_modules() {
+  g_rec.skip = true;
+  for (const std::string& id : g_launch_mods) module_cancel(id);
+}
+
+std::string ui_modules_env(uint32_t appid) {
+  launch_mods(appid);
+  return modules_env(g_launch_mods);
 }
 
 std::string ui_launch_exe(uint32_t appid) {

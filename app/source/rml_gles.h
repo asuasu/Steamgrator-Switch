@@ -1,5 +1,4 @@
-// Both renderers must draw the same picture, so only use what the CPU one supports.
-// Faults can't be caught here, check every EGL/GL step.
+// Must draw the same as the CPU renderer. Check every EGL/GL step, a crash can't be caught.
 #pragma once
 #ifdef __SWITCH__
 #include <EGL/egl.h>
@@ -9,7 +8,7 @@
 
 class GlesRenderer : public UiRenderer, public Rml::RenderInterface {
  public:
-  // On failure everything is released, so the framebuffer can take the window.
+  // On failure it lets the window go, so the framebuffer can use it.
   bool init(int w, int h, void (*log)(const char* line));
   // Call after Rml::Shutdown, RmlUi releases its textures through this.
   void shutdown();
