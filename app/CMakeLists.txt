@@ -56,7 +56,7 @@ add_executable(steamgrator source/main.cpp source/steam.cpp source/session.cpp s
 target_include_directories(steamgrator PRIVATE ${TP}/stb ${PORTLIBS_SWITCH2}/include)
 target_compile_options(steamgrator PRIVATE -Wall -fno-exceptions)
 set(SG_PROXY "" CACHE STRING "ip:port of the proxy built into the app; empty: only sdmc:/steamgrator/proxy.txt")
-# Fallbacks for version.txt and update_url.txt on the SD.
+# Fallbacks for version.txt and update_url.txt on the SD. Without SG_UPDATE_URL the app never updates itself.
 set(SG_VERSION "1.0" CACHE STRING "MAJOR.sub[.fix] of this build")
 set(SG_UPDATE_URL "" CACHE STRING "URL of the update manifest (.ini)")
 target_compile_definitions(steamgrator PRIVATE SG_PROXY="${SG_PROXY}" SG_VERSION="${SG_VERSION}")

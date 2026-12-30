@@ -9,8 +9,12 @@
 #include <string>
 #include <vector>
 
-#ifndef SG_UPDATE_MANIFEST_URL
-#define SG_UPDATE_MANIFEST_URL "https://example.invalid/steamgrator/update.ini"   // placeholder, or set update_url.txt on the SD
+// Without a manifest the app never updates itself: it checks nothing, ignores update_url.txt and drops a waiting NRO.
+#ifdef SG_UPDATE_MANIFEST_URL
+constexpr bool kSelfUpdate = true;
+#else
+constexpr bool kSelfUpdate = false;
+#define SG_UPDATE_MANIFEST_URL ""
 #endif
 #ifndef SG_VERSION
 #define SG_VERSION "1.0"

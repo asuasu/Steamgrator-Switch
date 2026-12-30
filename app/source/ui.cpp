@@ -659,7 +659,7 @@ std::vector<SetRowRef> settings_rows(int page) {
     r.push_back({SetRow::Compat, 0});
     r.push_back({SetRow::Advanced, 0});
     r.push_back({SetRow::Restore, 0});
-    if (!V.set_appid) r.push_back({SetRow::Update, 0});
+    if (!V.set_appid && kSelfUpdate) r.push_back({SetRow::Update, 0});
   } else if (page == kPageLaunch) {
     r.push_back({SetRow::Args, 0});
     r.push_back({SetRow::MainExe, 0});
@@ -4364,6 +4364,7 @@ uint32_t ui_touch(int kind, int x, int y) {
 }
 
 bool ui_start_update() {
+  if (!kSelfUpdate) return false;
   if (!g_ready || !el("upd-title")) return false;   // theme older than this popup
   upd_set(Upd::Checking);
   return true;

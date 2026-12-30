@@ -1499,6 +1499,7 @@ bool add_job(ModuleJob j) {
 }
 
 void start(bool apply_all) {
+  if (!kSelfUpdate) return;
   if (g_busy.exchange(true)) return;
   if (g_thread.joinable()) g_thread.join();
   g_cancel = false;
@@ -1566,6 +1567,11 @@ bool update_swap_nro(const std::string& root, const char* self, std::string& msg
   const std::string pending = root + "/steamgrator/update/steamgrator.nro";
   uint64_t n = 0;
   if (!file_size(pending, n)) return false;
+  if (!kSelfUpdate) {
+    std::remove(pending.c_str());
+    msg = "updates are off in this build: the waiting NRO was discarded";
+    return false;
+  }
   std::string target = self && *self ? self : "";
   if (target.empty() || !ends(lower(target), ".nro") || (!root.empty() && target.compare(0, root.size(), root) != 0))
     target = root + (exists(root + "/switch/steamgrator/steamgrator.nro") ? "/switch/steamgrator/steamgrator.nro" : "/switch/steamgrator.nro");
