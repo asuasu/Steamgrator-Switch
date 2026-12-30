@@ -55,6 +55,14 @@ If the console does not find the PC, press **X** on the search screen and type t
 to the `steamgrator` folder of the SD card. That covers only the Internet: copying and playing from the PC need the console
 to find it.
 
+### The console's own proxy
+
+If a proxy is on in the console's internet settings, Steamgrator uses it for Steam, downloads and updates, and for the
+games' connection to Steam. What a game connects to by itself does not go through it. The proxy must accept `CONNECT` to
+Steam's ports; one that asks for a user name and password does not work. `proxy.txt` wins over it, and an empty
+`proxy.txt` turns it off in Steamgrator. A PC running Steamgrator Proxy is used instead when the console's proxy does
+not answer, or when you type the PC's IP.
+
 ### Games on the PC
 
 The page of a game that your account owns, and that is installed and up to date in the PC's Steam, shows:

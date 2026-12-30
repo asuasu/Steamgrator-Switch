@@ -11,6 +11,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <mutex>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -44,7 +45,14 @@ int dial(const std::string& ip, int port, int ms) {
   struct sockaddr_in to = {};
   to.sin_family = AF_INET;
   to.sin_port = htons(uint16_t(port));
-  if (inet_pton(AF_INET, ip.c_str(), &to.sin_addr) != 1) return -1;
+  if (inet_pton(AF_INET, ip.c_str(), &to.sin_addr) != 1) {   // a configured proxy may be a name
+    struct addrinfo hints = {}, *res = nullptr;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(ip.c_str(), nullptr, &hints, &res) != 0 || !res) return -1;
+    to.sin_addr = reinterpret_cast<struct sockaddr_in*>(res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
+  }
   int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1, err = 0;
   if (fd < 0) return -1;
   socklen_t len = sizeof err;
@@ -226,6 +234,25 @@ std::string pc_parse_ip(const std::string& typed) {
   if (inet_pton(AF_INET, t.c_str(), &a) != 1) return "";
   const uint32_t first = ntohl(a.s_addr) >> 24;
   return first == 0 || first == 127 || first >= 224 ? "" : t;
+}
+
+std::string pc_system_proxy(bool& login) {
+  login = false;
+  std::string out;
+#ifdef __SWITCH__
+  if (R_FAILED(nifmInitialize(NifmServiceType_User))) return out;
+  static NifmNetworkProfileData profile;   // callers hold the proxy lock
+  if (R_SUCCEEDED(nifmGetCurrentNetworkProfile(&profile))) {
+    const NifmProxySetting& p = profile.ip_setting_data.proxy_setting;
+    const std::string server(p.server, strnlen(p.server, sizeof p.server));
+    if (p.enabled && p.port && !server.empty()) {
+      out = server + ":" + std::to_string(p.port);
+      login = p.auto_auth_enabled;
+    }
+  }
+  nifmExit();
+#endif
+  return out;
 }
 
 std::string pc_pick_proxy(const std::string& configured, const PcInfo& pc) {
