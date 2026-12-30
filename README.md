@@ -3,6 +3,17 @@
 A Steam client for Nintendo Switch 2 with homebrew: QR code sign-in, library, game downloads, achievements and cloud
 saves.
 
+## This fork
+
+[Upstream](https://github.com/marcussacana/Steamgrator-Switch) plus:
+
+- Downloads owned DLCs that upstream leaves out.
+- Uses the proxy in the console's internet settings.
+- **Compatibility** settings for the screen resolution (720p or 1080p) and the reported graphics card.
+- In Wine: replacing existing files, for games that could not save, and the Documents folder's registry entry.
+- It never updates itself, so an upstream release does not replace it. Recommended game settings and optional modules still
+  come from upstream.
+
 What is in this repository:
 
 | Folder | What it is |
