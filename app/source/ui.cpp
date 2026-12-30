@@ -442,7 +442,7 @@ struct FexOpt {
 const std::vector<OptValue> kOnOff = {{"1", "val.on"}, {"0", "val.off"}};
 enum { kOptTSO, kOptVectorTSO, kOptMemcpyTSO, kOptVolatile, kOptX87, kOptMultiblock, kOptMaxInst,
        kOptSMC, kOptL2, kOptL1, kOptABIFlags, kOptHud, kOptCompilers, kOptGpuMem,
-       kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptCorner, kOptParallelWake, kOptNullChecks, kOptResolution };
+       kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptCorner, kOptParallelWake, kOptNullChecks, kOptResolution, kOptGpu };
 const std::vector<FexOpt> kFexOpts = {
     {"TSOEnabled", kOnOff, {"1", "1", "1", "0"}, false},
     {"VectorTSOEnabled", kOnOff, {"1", "0", "0", "0"}, true},
@@ -479,6 +479,13 @@ const std::vector<FexOpt> kFexOpts = {
     {"parallel_wake", kOnOff, {"0", "0", "1", "1"}, false, true, "sync.", false},
     {"GuestNullChecks", kOnOff, {"1", "1", "1", "0"}, false},
     {"resolution", {{"720", "720p"}, {"1080", "1080p"}}, {"720", "720", "720", "720"}, false, false, "video."},   // the screen the game sees
+    // PCI vendor:device and name, what DXGI and D3D9 tell the game. wine.nro takes any.
+    {"gpu", {{"auto", "opt.gpu.v.auto"}, {"1002:6798 AMD Radeon R9 280X", "AMD Radeon R9 280X"},
+             {"1002:67df AMD Radeon RX 580", "AMD Radeon RX 580"}, {"1002:73ff AMD Radeon RX 6600", "AMD Radeon RX 6600"},
+             {"1002:163f AMD Custom GPU 0405", "Steam Deck"}, {"10de:13c2 NVIDIA GeForce GTX 970", "NVIDIA GeForce GTX 970"},
+             {"10de:1c03 NVIDIA GeForce GTX 1060 6GB", "NVIDIA GeForce GTX 1060"}, {"10de:1f08 NVIDIA GeForce RTX 2060", "NVIDIA GeForce RTX 2060"},
+             {"10de:2503 NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 3060"}, {"8086:3e92 Intel(R) UHD Graphics 630", "Intel UHD 630"}},
+     {"auto", "auto", "auto", "auto"}, false, false, "video."},
 };
 std::string opt_text(const FexOpt& o, const char* part) {
   return tr((std::string("opt.") + o.key + "." + part).c_str());
@@ -497,7 +504,7 @@ const std::vector<FexCat> kFexCats = {
 std::string cat_name(int c) { return tr((std::string("cat.") + kFexCats[size_t(c)].id).c_str()); }
 std::string cat_desc(int c) { return tr((std::string("cat.") + kFexCats[size_t(c)].id + ".desc").c_str()); }
 // Shown after the lender's three rows.
-const std::vector<int> kCompatOpts = {kOptResolution, kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptParallelWake, kOptSMC, kOptNullChecks, kOptGpuMem};
+const std::vector<int> kCompatOpts = {kOptResolution, kOptGpu, kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptParallelWake, kOptSMC, kOptNullChecks, kOptGpuMem};
 // legacy_lender is for old files without a "lender=" line.
 struct FexPreset { const char* key; bool legacy_lender; };
 constexpr FexPreset kPresets[] = {{"safe", false}, {"fast", true}, {"fastest", true}, {"unsafe", true}};
