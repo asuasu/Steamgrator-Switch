@@ -52,7 +52,7 @@ dkp_add_embedded_binary_library(session_nso_data session_nso)
 
 add_executable(steamgrator source/main.cpp source/steam.cpp source/session.cpp source/settings.cpp source/saves.cpp source/qr.cpp source/image.cpp source/rml_cpu.cpp
   source/rml_gles.cpp source/store.cpp source/ui.cpp source/i18n.cpp source/cdn_http.cpp source/update.cpp
-  source/achievements.cpp source/ach_io.cpp source/pc.cpp source/drm_files.cpp source/profiles.cpp source/modules.cpp source/repo_ini.cpp source/dlc.cpp)
+  source/achievements.cpp source/ach_io.cpp source/pc.cpp source/drm_files.cpp source/profiles.cpp source/modules.cpp source/repo_ini.cpp source/dlc.cpp source/launch.cpp)
 target_include_directories(steamgrator PRIVATE ${TP}/stb ${PORTLIBS_SWITCH2}/include)
 target_compile_options(steamgrator PRIVATE -Wall -fno-exceptions)
 set(SG_PROXY "" CACHE STRING "ip:port of the proxy built into the app; empty: only sdmc:/steamgrator/proxy.txt")

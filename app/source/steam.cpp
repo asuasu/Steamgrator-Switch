@@ -23,6 +23,7 @@
 #include "https.h"
 #include "cdn_http.h"
 #include "dlc.h"
+#include "launch.h"
 #include "i18n.h"
 #include "kv.h"
 #include "offline.h"
@@ -1112,8 +1113,10 @@ struct Worker {
   std::string pc_write_acf(uint32_t appid, Kv& state, bool remote) {
     Kv info;
     char exe[512] = {}, args[1024] = {}, workdir[512] = {};
-    if (!lib_app_info(*s, appid, info) || !sc_app_launch_info(s, appid, exe, sizeof exe, args, sizeof args, workdir, sizeof workdir))
-      return trf("pc.failed", {sc_error(s)});
+    if (!lib_app_info(*s, appid, info)) return trf("pc.failed", {sc_error(s)});
+    LaunchEntry own;
+    if (sc_app_launch_info(s, appid, exe, sizeof exe, args, sizeof args, workdir, sizeof workdir) && exe[0]) own = {exe, args, workdir};
+    else if (!public_launch(info, own)) return trf("pc.failed", {sc_error(s)});
     std::string languages, depots, dlc;
     if (const Kv* sl = info.find("common/supported_languages"))
       for (const Kv& k : sl->kids) languages += (languages.empty() ? "" : ",") + k.name;
@@ -1123,9 +1126,9 @@ struct Worker {
         const std::string a = d.str("dlcappid");
         if (!a.empty()) dlc += (dlc.empty() ? "" : ",") + a;
       }
-    kv_child(state, "sg_exe").value = exe;
-    kv_child(state, "sg_args").value = args;
-    kv_child(state, "sg_workdir").value = workdir;
+    kv_child(state, "sg_exe").value = own.exe;
+    kv_child(state, "sg_args").value = own.args;
+    kv_child(state, "sg_workdir").value = own.workdir;
     kv_child(state, "sg_depots").value = depots;
     kv_child(state, "sg_dlc").value = dlc;
     if (!languages.empty()) kv_child(state, "sg_languages").value = languages;
@@ -1271,9 +1274,9 @@ struct Worker {
     return "";
   }
 
-  // Runs after sc_app_install, which rewrites the manifest without these. False when it is worth trying again.
-  bool install_dlc(uint32_t appid, std::string lang, Progress& p) {
-    Kv info, root;
+  // state: the "AppState" of the game's manifest
+  bool read_acf(uint32_t appid, Kv& state) {
+    Kv root;
     std::string text;
     if (FILE* f = std::fopen(app_acf(appid).c_str(), "rb")) {
       char buf[4096];
@@ -1284,7 +1287,39 @@ struct Worker {
       s->err = "cannot read " + app_acf(appid);
       return false;
     }
-    Kv& state = root.kids[0];
+    state = std::move(root.kids[0]);
+    return true;
+  }
+  bool save_acf(uint32_t appid, const Kv& state) {
+    std::string text;
+    kv_write_text(state, text);
+    if (write_whole(app_acf(appid), text)) return true;
+    s->err = "cannot write " + app_acf(appid);
+    return false;
+  }
+
+  // Runs after sc_app_install, which rewrites the manifest. False when it is worth trying again.
+  bool install_launch(uint32_t appid) {
+    Kv info, state;
+    if (!read_acf(appid, state)) return false;
+    if (!state.str("sg_exe").empty()) return true;
+    if (!lib_app_info(*s, appid, info)) return !s->dead;
+    LaunchEntry e;
+    if (!public_launch(info, e)) {
+      sg_log(sh, "launch of %u: Steam lists no executable for the public branch", appid);
+      return true;
+    }
+    sg_log(sh, "launch of %u: %s, from the public branch's entry", appid, e.exe.c_str());
+    kv_child(state, "sg_exe").value = e.exe;
+    kv_child(state, "sg_args").value = e.args;
+    kv_child(state, "sg_workdir").value = e.workdir;
+    return save_acf(appid, state);
+  }
+
+  // Runs after sc_app_install, which rewrites the manifest without these. False when it is worth trying again.
+  bool install_dlc(uint32_t appid, std::string lang, Progress& p) {
+    Kv info, state;
+    if (!read_acf(appid, state)) return false;
     const std::string dir = app_dir(appid) + "/common/" + safe_installdir(state);
     if (!lib_app_info(*s, appid, info)) return !s->dead;
     if (!info.find("common/supported_languages/" + lang)) lang = "english";   // as the core does
@@ -1308,12 +1343,7 @@ struct Worker {
         continue;
       }
       dlc_record(state, d);
-      text.clear();
-      kv_write_text(state, text);
-      if (!write_whole(app_acf(appid), text)) {
-        s->err = "cannot write " + app_acf(appid);
-        return false;
-      }
+      if (!save_acf(appid, state)) return false;
     }
     return true;
   }
@@ -1358,7 +1388,7 @@ struct Worker {
     if (lang.empty()) lang = i18n_active().steam;
     sg_log(sh, "installing %u: language %s", appid, lang.c_str());
     bool ok = copy_err.empty() && sc_app_install(s, appid, dir.c_str(), nullptr, lang.c_str(), on_progress, &p) != 0 &&
-              install_dlc(appid, lang, p);
+              install_launch(appid) && install_dlc(appid, lang, p);
     {
       std::lock_guard<std::mutex> l(sh.mu);
       erase_id(sh.interrupted, appid);

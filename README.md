@@ -8,6 +8,7 @@ saves.
 [Upstream](https://github.com/marcussacana/Steamgrator-Switch) plus:
 
 - Downloads owned DLCs that upstream leaves out.
+- Finds the executable of games whose Steam launch entries are tied to the public branch.
 - Uses the proxy in the console's internet settings.
 - **Compatibility** settings for the screen resolution (720p or 1080p) and the reported graphics card.
 - In Wine: replacing existing files, for games that could not save, and the Documents folder's registry entry.
