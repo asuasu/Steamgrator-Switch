@@ -607,12 +607,21 @@ bool path_clean(const std::string& rel) {
   }
   return true;
 }
+
+// Any folder but the app's data, so that a package can move it. The installed one stays where the user put it.
+bool app_nro(const std::string& l) {
+  return !starts(l, "steamgrator/") && (l == "steamgrator.nro" || ends(l, "/steamgrator.nro"));
+}
+bool card_path(const std::string& l) {
+  const std::string p = "/" + l;
+  return p.find("/switch/") != std::string::npos || p.find("/steamgrator/") != std::string::npos || ends(l, ".nro");
+}
 }
 
 bool path_allowed(const std::string& rel) {
   if (!path_clean(rel)) return false;
   const std::string l = lower(rel);
-  if (l == "switch/steamgrator.nro" || l == "switch/wine.nro") return true;
+  if (app_nro(l) || l == "switch/wine.nro") return true;
   if (starts(l, "steamgrator/wine/")) {
     // The user's own files and choices.
     static const char* kKeep[] = {"steamgrator/wine/games/", "steamgrator/wine/modules/", "steamgrator/wine/env.txt", "steamgrator/wine/launch.env",
@@ -628,6 +637,32 @@ bool path_allowed(const std::string& rel) {
     return true;
   }
   return false;
+}
+
+std::string package_root(const std::vector<std::string>& names) {
+  auto has_data = [&](const std::string& at) {
+    for (const std::string& n : names) {
+      const std::string l = lower(n);
+      if (!starts(l, lower(at).c_str())) continue;
+      for (const char* d : {"steamgrator/wine/", "steamgrator/relocs/", "steamgrator/prefix/"})
+        if (l.compare(at.size(), std::strlen(d), d) == 0) return true;
+    }
+    return false;
+  };
+  for (const std::string& n : names) {
+    const std::string l = lower(n);
+    if (l != "steamgrator.nro" && !ends(l, "/steamgrator.nro")) continue;
+    for (size_t p = n.rfind('/'); p != std::string::npos; p = p ? n.rfind('/', p - 1) : std::string::npos)
+      if (has_data(n.substr(0, p + 1))) return n.substr(0, p + 1);
+    if (has_data("")) return "";
+    // Only the app: its usual folder tells where the card starts.
+    const size_t s = l.rfind("/switch/");
+    if (s != std::string::npos) return n.substr(0, s + 1);
+    if (starts(l, "switch/")) return "";
+  }
+  for (const std::string& n : names)
+    if (n == "sg-update.txt" || ends(n, "/sg-update.txt")) return n.substr(0, n.size() - 13);
+  return "";
 }
 
 }  // namespace upd
@@ -1214,9 +1249,21 @@ bool apply(const Package& p, const Ver& from, const std::string& zip_path, bool&
     return false;
   }
   std::string meta;
-  std::vector<std::string> files;
+  std::vector<std::string> files, names;
   for (const ZipEntry& z : entries) {
-    if (z.name == "sg-update.txt") {
+    if (!z.name.empty() && z.name.back() == '/') continue;
+    if (!path_clean(z.name)) {
+      f = {"upd.err.apply", "path not allowed in the package: " + z.name};
+      return false;
+    }
+    names.push_back(z.name);
+  }
+  const std::string root = package_root(names);
+  if (!root.empty()) logf("%s: the SD card root in the package is %s", ver_str(p.ver).c_str(), root.c_str());
+  std::vector<ZipEntry> wanted;
+  for (ZipEntry& z : entries) {
+    if (!z.name.empty() && z.name.back() == '/') continue;
+    if (z.name == "sg-update.txt" || z.name == root + "sg-update.txt") {
       const std::string mp = stage + "/sg-update.txt";
       if (!make_parents(mp) || !zip_extract(zf, zsize, z, mp, err, [](uint64_t) {}) || !read_text(mp, meta, 4 << 20)) {
         f = {"upd.err.apply", "sg-update.txt: " + err};
@@ -1224,12 +1271,17 @@ bool apply(const Package& p, const Ver& from, const std::string& zip_path, bool&
       }
       continue;
     }
-    if (!z.name.empty() && z.name.back() == '/') continue;
-    if (!path_allowed(z.name)) {
+    const bool inside = starts(z.name, root.c_str());
+    // Texts beside the root are fine. Files of the install there mean the root is wrong.
+    if (!inside && !card_path(lower(z.name))) continue;
+    const std::string rel = inside ? z.name.substr(root.size()) : z.name;
+    if (!inside || !path_allowed(rel)) {
       f = {"upd.err.apply", "path not allowed in the package: " + z.name};
       return false;
     }
-    files.push_back(z.name);
+    files.push_back(rel);
+    z.name = rel;
+    wanted.push_back(z);
   }
   if (meta.empty()) {
     f = {"upd.err.apply", "the package has no sg-update.txt"};
@@ -1264,14 +1316,14 @@ bool apply(const Package& p, const Ver& from, const std::string& zip_path, bool&
     return false;
   }
   // Extract everything first, so a bad package changes nothing.
-  if (!extract_all(zf, zsize, entries, stage, f)) return false;
+  if (!extract_all(zf, zsize, wanted, stage, f)) return false;
   hold.reset();
   // If this stops halfway the package is applied again, moving twice is fine.
   // The running NRO can't be replaced here.
   logf("%s: applying %zu files, %zu removals", ver_str(p.ver).c_str(), files.size(), removes.size());
   for (const std::string& rel : files) {
     std::string target = sg_path(rel);
-    if (lower(rel) == "switch/steamgrator.nro") {
+    if (app_nro(lower(rel))) {
       target = update_dir() + "/steamgrator.nro";
       nro_staged = true;
     }
@@ -1281,6 +1333,7 @@ bool apply(const Package& p, const Ver& from, const std::string& zip_path, bool&
     }
   }
   for (const std::string& rel : removes) {
+    if (app_nro(lower(rel))) continue;   // it may be the one running
     const std::string t = sg_path(rel);
     if (is_dir(t)) remove_tree(t);
     else std::remove(t.c_str());
@@ -1561,6 +1614,16 @@ bool module_remove(const std::string& id) {
   std::lock_guard<std::mutex> l(g_mu);
   if (!add_job({{}, old})) logf("module %s: its files go with the next install", id.c_str());   // the app is updating
   return true;
+}
+
+std::string update_sd_root(const char* self) {
+  const std::string path = self ? self : "";
+  // From the top: a copy of the install kept in another folder must not win over the one in use.
+  for (size_t p = path.find('/'); p != std::string::npos; p = path.find('/', p + 1)) {
+    uint64_t n = 0;
+    if (file_size(path.substr(0, p) + "/steamgrator/wine/wine.nro", n)) return path.substr(0, p);
+  }
+  return "sdmc:";
 }
 
 bool update_swap_nro(const std::string& root, const char* self, std::string& msg) {

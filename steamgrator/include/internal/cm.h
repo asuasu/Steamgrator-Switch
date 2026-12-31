@@ -73,6 +73,8 @@ struct sc_session {
   std::string ip_country;
   uint32_t public_ip = 0;           // our address as Steam sees it (host order), from the logon response
   std::string status;  // human-readable current activity (e.g. file being downloaded)
+  bool preparing = false;           // an install is checking the disk, nothing downloads yet; set before each progress call
+  uint32_t prep_done = 0, prep_total = 0;   // files of the depot checked so far (total 0: manifest not here yet)
   uint64_t next_job = 1;
   // auth flow state
   uint64_t auth_client_id = 0; std::string auth_request_id; uint64_t auth_steamid = 0;

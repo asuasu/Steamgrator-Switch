@@ -5,6 +5,7 @@
 import os
 import random
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -84,6 +85,7 @@ def make_steam(root):
     write(os.path.join(g, "Data", "big.pak"), big)
     write(os.path.join(g, "Data", "Ação.txt"), b"utf8")
     write(os.path.join(g, "Data", "sub", "a.txt"), b"a")
+    write(os.path.join(g, "Data", "zeros.pak"), bytes(3_000_000))
     write(os.path.join(g, "empty.txt"), b"")
     os.makedirs(os.path.join(g, "vazia"))
     secret = os.path.join(root, "secret")
@@ -118,7 +120,7 @@ def tests(exe, root):
 
         tree = [r.split("\t") for r in c.ask("TREE 10").decode().splitlines()]
         paths = [t[3] for t in tree]
-        assert paths == ["Data", "empty.txt", "game.exe", "vazia", "Data/Ação.txt", "Data/big.pak", "Data/sub", "Data/sub/a.txt"], paths
+        assert paths == ["Data", "empty.txt", "game.exe", "vazia", "Data/Ação.txt", "Data/big.pak", "Data/sub", "Data/zeros.pak", "Data/sub/a.txt"], paths
         assert c.ask("TREE 30") == c.ask("TREE 40") == c.ask("ACF 99") == "nogame"
         yield "the tree: parents first, no links, only listed games"
 
@@ -151,6 +153,48 @@ def tests(exe, root):
             assert c.ask(bad) == "request", bad
         assert c.ask("PING") == b""
         yield "bad requests get an error and the connection goes on"
+
+        def line(path, off, n, size=None, time_=None):
+            s, t = info.get(path, ("6", "1"))
+            return f"{size or s} {time_ or t} {off} {n} {path}\n"
+
+        def pack(*lines, app=10):
+            body = "".join(lines).encode()
+            c.s.sendall(f"PACK {app} {len(body)}\n".encode() + body)
+            r = c.answer()
+            if r != b"":
+                return r
+            frames = []
+            while True:
+                raw, packed = struct.unpack("<II", c.f.read(8))
+                data = c.f.read(packed)
+                if not raw:
+                    return (data.decode() or "ok"), frames
+                assert packed <= raw <= 1 << 20 and (packed == raw or data[:4] == b"\x28\xb5\x2f\xfd"), (raw, packed)
+                frames.append((raw, data))
+        assert c.ask("CAPS") == b"pack=1\n"
+        small = [line("game.exe", 0, 9), line("Data/Ação.txt", 1, 3), line("empty.txt", 0, 0), line("game.exe", 2, 4)]
+        assert pack(*small) == ("ok", [(16, b"MZJogo Umtf8Jogo")])
+        end, frames = pack(line("game.exe", 0, 2), line("Data/big.pak", 0, 3 << 20), line("Data/big.pak", len(big) - 5, 5))
+        assert end == "ok" and [f[0] for f in frames] == [1 << 20] * 3 + [7]
+        assert b"".join(f[1] for f in frames) == b"MZ" + big[:3 << 20] + big[-5:]   # random data goes as it is
+        end, frames = pack(line("Data/zeros.pak", 0, 3_000_000))
+        assert end == "ok" and sum(f[0] for f in frames) == 3_000_000 and sum(len(f[1]) for f in frames) < 2000
+        assert pack() == ("ok", [])
+        yield "PACK: many pieces in one answer, stored or compressed"
+
+        for bad in ["../../../../secret/s.txt", "link/s.txt", "Data/../../../appmanifest_10.acf", "C:/Windows/win.ini", "Data", "NUL", ".."]:
+            r, frames = pack(line("game.exe", 0, 9), line(bad, 0, 6, "6", t))
+            assert r in ("path", "nofile") and b"".join(f[1] for f in frames) in (b"", b"MZJogo Um"), (bad, r)
+        assert pack(line("game.exe", 0, 4), line("game.exe", 0, 4, "4"))[0] == "changed" and pack(line("game.exe", 0, 1), app=30)[0] == "nogame"
+        for bad in [["x\n"], ["9 1 0 1\n"], [line("game.exe", 0, 99)], [line("game.exe", 10, 0)], [line("Data/big.pak", 0, 5 << 20)] * 2,
+                    [line("game.exe", 0, 1)[:-1]], [line("game.exe", 0, 1)] * 4097, [line("Data/big.pak", 0, 9 << 20, str(9 << 20))]]:
+            assert pack(*bad) == "request", bad[0]
+        assert c.ask("PING") == b""
+        for bad in ["PACK 10 999999", "PACK 10", "PACK x 5"]:
+            d = Lib(port)
+            assert d.ask(bad) == "request" and d.answer() == "closed", bad
+        yield "PACK: same limits as READ, bad lists are refused"
 
         t0, n = time.time(), 0
         while time.time() - t0 < 2:

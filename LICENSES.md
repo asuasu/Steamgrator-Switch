@@ -10,7 +10,7 @@ The full texts are in `licenses/`. Whoever distributes the binaries must send th
 | --- | --- | --- |
 | mbedTLS (in `libsteamcore.a`) | Apache 2.0 | `mbedtls.txt` |
 | zlib (in `libsteamcore.a`) | zlib | `zlib.txt` |
-| Zstandard (in `libsteamcore.a`) | 3-clause BSD | `zstd.txt` |
+| Zstandard (in `libsteamcore.a` and the proxy) | 3-clause BSD | `zstd.txt` |
 | LZMA SDK (in `libsteamcore.a`) | Public domain | |
 | RmlUi | MIT | `RmlUi.txt` |
 | stb_image | MIT or public domain | `stb.txt` |
@@ -48,6 +48,9 @@ Built from `wine/`: Wine, under the LGPL 2.1 or later (`wine/LICENSE`, `wine/COP
 license. They are not part of `out/`. Whoever distributes them must offer the source code, and add the licenses of what is
 linked into them: FEX, GStreamer, GLib, FFmpeg, capstone and the console's libraries. The devkit's FFmpeg is built with its
 GPL parts, so `wine.nro` as a whole is under the GPL 2 or later.
+
+DXVK (zlib license) and vkd3d-proton (LGPL 2.1), with our changes, come from
+[steamgrator-dxvk](https://github.com/marcussacana/steamgrator-dxvk), branch `horizon`.
 
 ## `steamgrator-proxy.exe`
 

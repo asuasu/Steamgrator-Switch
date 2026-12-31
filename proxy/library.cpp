@@ -5,7 +5,14 @@
 //   ACF <appid>
 //   TREE <appid>
 //   READ <appid> <size> <time> <offset> <length> <path>
+//   CAPS
+//   PACK <appid> <bytes>, then that many bytes of lines: <size> <time> <offset> <length> <path>
 // Answers: "OK <bytes>\n" and the data, or "ERR <reason>\n".
+//
+// CAPS lists what was added after version 1. Older proxies answer "ERR request".
+// PACK exists because one request per small file is too slow. After "OK 0\n" come frames of
+//   <raw size> <packed size> (32 bits, little endian), then the data: one zstd frame, or stored if the sizes are equal.
+// Raw size 0 is the end: packed size 0 for success, else the length of the error text.
 //
 // Read only, and nothing outside the games' folders can be reached.
 #ifndef _WIN32_WINNT
@@ -23,12 +30,17 @@
 #include <map>
 #include <memory>
 #include <vector>
+#include "zstd/zstd.h"
 
 namespace {
 
 constexpr DWORD kIdleMs = 120000;             // the console sends PING to stay connected
 constexpr long long kMaxRead = 4 << 20;
 constexpr LONG kMaxClients = 64;
+constexpr size_t kMaxPackList = 128 << 10, kMaxPackItems = 4096;
+constexpr unsigned long long kMaxPack = 8 << 20;
+constexpr size_t kFrame = 1 << 20;            // the console refuses bigger ones
+constexpr ULONGLONG kFrameMs = 1000;          // a slow disk must not look like a lost connection
 
 LibraryHost g_host;
 std::string g_steam_dir;
@@ -431,45 +443,158 @@ bool fail(SOCKET s, const char* why) {
   return send_all(s, t.data(), t.size());
 }
 
-bool do_read(SOCKET s, const std::string& args, Files& files, std::vector<char>& buf) {
-  std::string part[5];
+struct Piece {
+  unsigned long long size = 0, off = 0, len = 0;
+  long long time = 0;
+  std::string path;
+};
+
+// "<size> <time> <offset> <length> <path>"
+bool parse_piece(const std::string& args, Piece& p) {
+  std::string part[4];
   size_t at = 0;
-  for (std::string& p : part) {
+  for (std::string& v : part) {
     const size_t e = args.find(' ', at);
-    if (e == std::string::npos) return fail(s, "request");
-    p = args.substr(at, e - at);
+    if (e == std::string::npos) return false;
+    v = args.substr(at, e - at);
     at = e + 1;
   }
-  unsigned long long id = 0, size = 0, off = 0, len = 0;
-  const bool neg = !part[2].empty() && part[2][0] == '-';
+  const bool neg = !part[1].empty() && part[1][0] == '-';
   unsigned long long time = 0;
-  if (!number(part[0], id) || id > 0xFFFFFFFFull || !number(part[1], size) || !number(neg ? part[2].substr(1) : part[2], time) ||
-      !number(part[3], off) || !number(part[4], len) || len > static_cast<unsigned long long>(kMaxRead)) return fail(s, "request");
-  const char* err = "";
-  const HANDLE h = files.get(static_cast<uint32_t>(id), size, neg ? -static_cast<long long>(time) : static_cast<long long>(time), args.substr(at), err);
-  if (!h) return fail(s, err);
-  if (off > size) off = size;
-  len = std::min(len, size - off);
-  buf.resize(static_cast<size_t>(std::max<unsigned long long>(len, 1)));
-  size_t have = 0;
-  while (have < len) {
+  if (!number(part[0], p.size) || !number(neg ? part[1].substr(1) : part[1], time) || !number(part[2], p.off) || !number(part[3], p.len)) return false;
+  p.time = neg ? -static_cast<long long>(time) : static_cast<long long>(time);
+  p.path = args.substr(at);
+  return true;
+}
+
+bool read_at(HANDLE h, unsigned long long off, char* to, size_t len) {
+  for (size_t have = 0; have < len;) {
     OVERLAPPED ov = {};
     ov.Offset = static_cast<DWORD>(off + have);
     ov.OffsetHigh = static_cast<DWORD>((off + have) >> 32);
     DWORD n = 0;
-    if (!ReadFile(h, buf.data() + have, static_cast<DWORD>(len - have), &n, &ov) || !n) return fail(s, "read");
+    if (!ReadFile(h, to + have, static_cast<DWORD>(len - have), &n, &ov) || !n) return false;
     have += n;
   }
-  const std::string head = "OK " + std::to_string(len) + "\n";
-  if (!send_all(s, head.data(), head.size()) || !send_all(s, buf.data(), have)) return false;
-  g_host.count(static_cast<long long>(have));
   return true;
+}
+
+bool do_read(SOCKET s, const std::string& args, Files& files, std::vector<char>& buf) {
+  const size_t sp = args.find(' ');
+  unsigned long long id = 0;
+  Piece p;
+  if (sp == std::string::npos || !number(args.substr(0, sp), id) || id > 0xFFFFFFFFull || !parse_piece(args.substr(sp + 1), p) ||
+      p.len > static_cast<unsigned long long>(kMaxRead)) return fail(s, "request");
+  const char* err = "";
+  const HANDLE h = files.get(static_cast<uint32_t>(id), p.size, p.time, p.path, err);
+  if (!h) return fail(s, err);
+  const unsigned long long off = std::min(p.off, p.size);
+  const size_t len = static_cast<size_t>(std::min(p.len, p.size - off));
+  buf.resize(std::max<size_t>(len, 1));
+  if (!read_at(h, off, buf.data(), len)) return fail(s, "read");
+  const std::string head = "OK " + std::to_string(len) + "\n";
+  if (!send_all(s, head.data(), head.size()) || !send_all(s, buf.data(), len)) return false;
+  g_host.count(static_cast<long long>(len));
+  return true;
+}
+
+class Packer {
+ public:
+  explicit Packer(SOCKET s) : s_(s), raw_(kHead + kFrame), packed_(kHead + kFrame), zstd_(ZSTD_createCCtx(), ZSTD_freeCCtx) {}
+  void start() {
+    used_ = 0;
+    sent_ms_ = GetTickCount64();
+  }
+  bool add(HANDLE h, const Piece& p, const char*& err) {
+    for (unsigned long long done = 0; done < p.len;) {
+      const size_t n = static_cast<size_t>(std::min<unsigned long long>(kFrame - used_, p.len - done));
+      if (!read_at(h, p.off + done, raw_.data() + kHead + used_, n)) {
+        err = "read";
+        return true;
+      }
+      used_ += n;
+      done += n;
+      if ((used_ == kFrame || GetTickCount64() - sent_ms_ >= kFrameMs) && !flush()) return false;
+    }
+    return true;
+  }
+  bool end(const char* err) {
+    if (!*err) return flush() && frame(raw_, 0, 0);
+    const size_t n = std::strlen(err);
+    std::memcpy(raw_.data() + kHead, err, n);
+    return frame(raw_, 0, n);
+  }
+
+ private:
+  static constexpr size_t kHead = 8;
+  bool frame(std::vector<char>& b, size_t raw, size_t packed) {
+    const size_t v[2] = {raw, packed};
+    for (int i = 0; i < 8; i++) b[static_cast<size_t>(i)] = static_cast<char>(v[i / 4] >> (i % 4 * 8));
+    if (!send_all(s_, b.data(), kHead + packed)) return false;
+    g_host.count(static_cast<long long>(kHead + packed));
+    sent_ms_ = GetTickCount64();
+    return true;
+  }
+  bool flush() {
+    if (!used_) return true;
+    const size_t raw = used_;
+    used_ = 0;
+    // Data that hardly shrinks goes as it is, to spare the console's CPU.
+    const size_t n = zstd_ ? ZSTD_compressCCtx(zstd_.get(), packed_.data() + kHead, raw - raw / 32, raw_.data() + kHead, raw, 1) : 0;
+    return !n || ZSTD_isError(n) || n >= raw ? frame(raw_, raw, raw) : frame(packed_, raw, n);
+  }
+  SOCKET s_;
+  std::vector<char> raw_, packed_;
+  std::unique_ptr<ZSTD_CCtx, size_t (*)(ZSTD_CCtx*)> zstd_;
+  size_t used_ = 0;
+  ULONGLONG sent_ms_ = 0;
+};
+
+// in: what was already received after the request line.
+bool do_pack(SOCKET s, const std::string& args, std::string& in, Files& files, std::unique_ptr<Packer>& packer) {
+  const size_t sp = args.find(' ');
+  unsigned long long id = 0, bytes = 0, total = 0;
+  if (sp == std::string::npos || !number(args.substr(0, sp), id) || id > 0xFFFFFFFFull || !number(args.substr(sp + 1), bytes) || bytes > kMaxPackList) {
+    fail(s, "request");
+    return false;   // the list that follows cannot be skipped
+  }
+  while (in.size() < bytes) {
+    char tmp[4096];
+    const int r = recv(s, tmp, sizeof tmp, 0);
+    if (r <= 0) return false;
+    in.append(tmp, static_cast<size_t>(r));
+  }
+  std::vector<Piece> list;
+  bool good = true;
+  for (size_t at = 0; good && at < bytes;) {
+    const size_t e = in.find('\n', at);
+    Piece p;
+    good = e != std::string::npos && e < bytes && list.size() < kMaxPackItems && parse_piece(in.substr(at, e - at), p) &&
+           p.off <= p.size && p.len <= p.size - p.off && p.len <= kMaxPack && (total += p.len) <= kMaxPack;
+    at = e + 1;
+    list.push_back(std::move(p));
+  }
+  in.erase(0, static_cast<size_t>(bytes));
+  if (!good) return fail(s, "request");
+  if (!send_all(s, "OK 0\n", 5)) return false;
+  if (!packer) packer = std::make_unique<Packer>(s);
+  packer->start();
+  const char* err = "";
+  for (const Piece& p : list) {
+    const char* why = "";
+    const HANDLE h = files.get(static_cast<uint32_t>(id), p.size, p.time, p.path, why);
+    if (!h) err = why;
+    else if (!packer->add(h, p, err)) return false;
+    if (*err) break;
+  }
+  return packer->end(err);
 }
 
 void serve(SOCKET s, const std::string& peer) {
   std::string in;
   std::vector<char> buf;
   Files files;
+  std::unique_ptr<Packer> packer;
   bool hello = false;
   for (;;) {
     size_t nl;
@@ -499,6 +624,10 @@ void serve(SOCKET s, const std::string& peer) {
       alive = ok(s, "");
     } else if (cmd == "READ") {
       alive = do_read(s, args, files, buf);
+    } else if (cmd == "PACK") {
+      alive = do_pack(s, args, in, files, packer);
+    } else if (cmd == "CAPS") {
+      alive = ok(s, "pack=1\n");
     } else if (cmd == "LIST") {
       std::string out;
       for (const auto& g : games())

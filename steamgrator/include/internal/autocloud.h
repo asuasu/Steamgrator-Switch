@@ -12,7 +12,9 @@
 
 struct Kv;
 
-struct AutoCloudRule { std::string root, path, pattern; bool recursive = false; };   // '/' separated, no slash at the ends
+// local_*: where the files are on Windows, "rootoverrides" can move them.
+// '/' separated, no slash at the ends.
+struct AutoCloudRule { std::string root, path, pattern; bool recursive = false; std::string local_root, local_path; };
 
 // An empty one leaves its rules out.
 struct AutoCloudDirs { std::string install, documents, local, local_low, roaming, saved_games, program_data; };
