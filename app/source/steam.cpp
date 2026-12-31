@@ -1245,15 +1245,17 @@ struct Worker {
     mkdir((dir + "/common").c_str(), 0777);
     sg_log(sh, "pc: copying %u from %s: %zu items, %llu MB left", appid, pc.name.c_str(), files.size(), (unsigned long long)(left >> 20));
     const uint64_t t0 = mono_ms();
-    err = pc_copy(pc.ip, pc.lib, appid, files, game, journal, [this](uint64_t done, uint64_t total) {
+    PcCopyStats st;
+    err = pc_copy(pc.ip, pc.lib, appid, files, game, journal, [&](uint64_t done, uint64_t total) {
       sh.done = done;
       sh.total = total;
       heartbeat();
       return !sh.cancel && !stopping();
-    });
+    }, &st);
     const uint64_t ms = std::max<uint64_t>(1, mono_ms() - t0);
-    sg_log(sh, "pc: copy of %u: %s, %llu s, %.1f MB/s", appid, err.empty() ? "complete" : err.c_str(), (unsigned long long)(ms / 1000),
-           double(left - std::min(left, pc_copy_left(files, game, journal))) / 1000.0 / double(ms));
+    sg_log(sh, "pc: copy of %u: %s, %llu s, %.1f MB/s, %s, %d connections", appid, err.empty() ? "complete" : err.c_str(),
+           (unsigned long long)(ms / 1000), double(st.written) / 1000.0 / double(ms), st.packed ? "packed" : "older proxy", st.connections);
+    if (!st.why.empty()) sg_log(sh, "pc: %s", st.why.c_str());
     if (!err.empty()) return err == "stopped" ? tr("msg.install_cancelled") : pc_reason(err);
     if (!(err = pc_write_acf(appid, state, false)).empty()) return err;
     std::remove(journal.c_str());

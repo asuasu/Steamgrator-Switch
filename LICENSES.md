@@ -10,7 +10,7 @@ The full texts are in `licenses/`. Whoever distributes the binaries must send th
 | --- | --- | --- |
 | mbedTLS (in `libsteamcore.a`) | Apache 2.0 | `mbedtls.txt` |
 | zlib (in `libsteamcore.a`) | zlib | `zlib.txt` |
-| Zstandard (in `libsteamcore.a`) | 3-clause BSD | `zstd.txt` |
+| Zstandard (in `libsteamcore.a` and the proxy) | 3-clause BSD | `zstd.txt` |
 | LZMA SDK (in `libsteamcore.a`) | Public domain | |
 | RmlUi | MIT | `RmlUi.txt` |
 | stb_image | MIT or public domain | `stb.txt` |

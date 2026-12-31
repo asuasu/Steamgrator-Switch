@@ -17,7 +17,8 @@ set "OBJ=%TEMP%\steamgrator-proxy-build"
 if not exist "%OBJ%" mkdir "%OBJ%"
 pushd "%HERE%"
 rc /nologo /fo "%OBJ%\proxy.res" proxy.rc || goto fail
-cl /nologo /std:c++17 /utf-8 /O2 /MT /W4 /EHsc /D_CRT_SECURE_NO_WARNINGS /Fo"%OBJ%\\" /Fe"%OUT%\steamgrator-proxy.exe" proxy.cpp library.cpp "%OBJ%\proxy.res" /link ws2_32.lib iphlpapi.lib shell32.lib advapi32.lib /MANIFEST:NO || goto fail
+cl /nologo /c /O2 /MT /w /Fo"%OBJ%\\" zstd\zstd.c || goto fail
+cl /nologo /std:c++17 /utf-8 /O2 /MT /W4 /EHsc /D_CRT_SECURE_NO_WARNINGS /Fo"%OBJ%\\" /Fe"%OUT%\steamgrator-proxy.exe" proxy.cpp library.cpp "%OBJ%\zstd.obj" "%OBJ%\proxy.res" /link ws2_32.lib iphlpapi.lib shell32.lib advapi32.lib /MANIFEST:NO || goto fail
 popd
 exit /b 0
 :fail

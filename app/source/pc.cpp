@@ -1,6 +1,7 @@
 #include "pc.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -8,8 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <deque>
 #include <fcntl.h>
+#include <memory>
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -19,6 +20,8 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <zstd.h>
 #ifdef __SWITCH__
 #include <switch.h>
 #else
@@ -27,7 +30,14 @@
 
 namespace {
 constexpr int kFindPort = 8091;
-constexpr size_t kChunk = 1u << 20;
+constexpr size_t kChunk = 1u << 20;   // also the biggest frame of PACK
+constexpr size_t kBatch = 2u << 20;
+// The proxy does not read while it sends, so the requests must fit in the socket buffers.
+constexpr size_t kBatchList = 24u << 10;
+// One connection is held back by the console's receive buffer (256 KB at most).
+constexpr size_t kConnections = 4;
+constexpr size_t kReady = 8;   // batches in memory
+constexpr int kWriters = 3;    // libnx opens 3 sessions to the file system service
 
 long long now_ms() {
   struct timespec ts;
@@ -127,10 +137,103 @@ std::set<std::string> journal_load(const std::string& path) {
   return done;
 }
 
-bool is_done(const PcFile& f, const std::string& dir, const std::set<std::string>& done) {
-  struct stat st;
-  return done.count(journal_line(f)) && stat((dir + "/" + f.path).c_str(), &st) == 0 && uint64_t(st.st_size) == f.size;
+#ifdef __SWITCH__
+// out needs the whole FS_MAX_PATH, the service reads all of it.
+FsFileSystem* sd_path(const std::string& path, char (&out)[FS_MAX_PATH]) {
+  const size_t colon = path.find(':');
+  std::memset(out, 0, sizeof out);
+  if (colon == std::string::npos || path.size() - colon > sizeof out) return nullptr;
+  std::memcpy(out, path.data() + colon + 1, path.size() - colon - 1);
+  return fsdevGetDeviceFileSystem(path.substr(0, colon).c_str());
 }
+
+// On the default core a thread competes with the UI.
+void any_core() {
+  u64 cores = 0;
+  if (R_SUCCEEDED(svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) && cores) svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, u32(cores));
+}
+#else
+void any_core() {}
+#endif
+
+// On FAT/exFAT finding one file scans its folder, so each folder is listed only once.
+class Sizes {
+ public:
+  bool same(const std::string& path, uint64_t size) {
+#ifdef __SWITCH__
+    const size_t cut = path.rfind('/');
+    if (cut != std::string::npos) {
+      const auto [it, fresh] = folders_.try_emplace(path.substr(0, cut));
+      Folder& d = it->second;
+      if (fresh) d.listed = list(it->first, d.files);
+      if (d.listed) {
+        const auto f = d.files.find(path.substr(cut + 1));
+        return f != d.files.end() && f->second == size;
+      }
+    }
+#endif
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && uint64_t(st.st_size) == size;
+  }
+
+#ifdef __SWITCH__
+ private:
+  using Files = std::unordered_map<std::string, uint64_t>;
+  struct Folder { bool listed = false; Files files; };
+  static bool list(const std::string& dir, Files& out) {
+    char p[FS_MAX_PATH];
+    FsFileSystem* fs = sd_path(dir, p);
+    FsDir d;
+    if (!fs || R_FAILED(fsFsOpenDirectory(fs, p, FsDirOpenMode_ReadFiles, &d))) return false;
+    std::vector<FsDirectoryEntry> part(64);
+    s64 n = 0;
+    Result rc;
+    while (R_SUCCEEDED(rc = fsDirRead(&d, &n, part.size(), part.data())) && n > 0)
+      for (s64 i = 0; i < n; i++) out[part[size_t(i)].name] = uint64_t(part[size_t(i)].file_size);
+    fsDirClose(&d);
+    return R_SUCCEEDED(rc);
+  }
+  std::unordered_map<std::string, Folder> folders_;
+#endif
+};
+
+bool is_done(const PcFile& f, const std::string& dir, const std::set<std::string>& done, Sizes& sizes) {
+  return done.count(journal_line(f)) && sizes.same(dir + "/" + f.path, f.size);
+}
+
+// A whole file. Returns "" or what failed.
+std::string write_small(const std::string& path, const char* data, size_t n) {
+  std::string bad;
+#ifdef __SWITCH__
+  // newlib would create it empty and then grow it, slow with thousands of files.
+  auto failed = [&](const char* what, Result rc) {
+    char b[48];
+    std::snprintf(b, sizeof b, "%s 0x%x", what, unsigned(rc));
+    if (bad.empty()) bad = b;
+  };
+  char p[FS_MAX_PATH];
+  FsFileSystem* fs = sd_path(path, p);
+  if (!fs) return "path";
+  Result rc = fsFsCreateFile(fs, p, s64(n), 0);
+  const bool created = R_SUCCEEDED(rc);
+  if (!created && rc != 0x402) failed("create", rc);   // 0x402: it exists, an earlier copy was cut
+  if (!bad.empty()) return bad;
+  FsFile f;
+  if (R_FAILED(rc = fsFsOpenFile(fs, p, FsOpenMode_Write, &f))) failed("open", rc);
+  if (!bad.empty()) return bad;
+  if (!created && R_FAILED(rc = fsFileSetSize(&f, s64(n)))) failed("resize", rc);
+  if (bad.empty() && n && R_FAILED(rc = fsFileWrite(&f, 0, data, n, FsWriteOption_None))) failed("write", rc);
+  fsFileClose(&f);
+#else
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return "create";
+  std::setvbuf(f, nullptr, _IONBF, 0);
+  if (std::fwrite(data, 1, n, f) != n) bad = "write";
+  if (std::fclose(f) != 0 && bad.empty()) bad = "close";
+#endif
+  return bad;
+}
+
 bool find(PcInfo& out, int ms, const std::function<bool()>& stop, const std::string& first, bool only, std::string* asked) {
   // Another search may share kFindPort, and only one socket would get the answer.
   int fd[2], one = 1;
@@ -263,24 +366,43 @@ bool PcClient::send(const std::string& line) {
   for (size_t at = 0; at < s.size();) {
     const ssize_t n = fd_ < 0 ? -1 : ::send(fd_, s.data() + at, s.size() - at, 0);
     if (n > 0) at += size_t(n);
-    else if (fd_ < 0 || (errno != EAGAIN && errno != EWOULDBLOCK) || !wait_fd(fd_, POLLOUT, wait_ms)) return false;
+    else if (fd_ < 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+      why = "send, errno " + std::to_string(fd_ < 0 ? 0 : errno);
+      return false;
+    } else if (!wait_fd(fd_, POLLOUT, wait_ms)) {
+      why = "the PC took nothing for " + std::to_string(wait_ms) + " ms";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool PcClient::get(char* p, size_t n) {
+  while (n) {
+    const ssize_t r = fd_ < 0 ? 0 : recv(fd_, p, n, 0);
+    if (r > 0) {
+      p += r;
+      n -= size_t(r);
+    } else if (!r) {
+      why = "closed by the PC";
+      return false;
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+      why = "receive, errno " + std::to_string(errno);
+      return false;
+    } else if (!wait_fd(fd_, POLLIN, wait_ms)) {
+      why = "nothing from the PC for " + std::to_string(wait_ms) + " ms";
+      return false;
+    }
   }
   return true;
 }
 
 bool PcClient::receive(std::string& body, std::string& err) {
-  auto get = [&](char* p, size_t n) -> ssize_t {
-    for (;;) {
-      const ssize_t r = fd_ < 0 ? 0 : recv(fd_, p, n, 0);
-      if (r > 0) return r;
-      if (!r || (errno != EAGAIN && errno != EWOULDBLOCK) || !wait_fd(fd_, POLLIN, wait_ms)) return -1;
-    }
-  };
   err = "network";
   char head[64];
   size_t n = 0;
   for (;;) {
-    if (n == sizeof head - 1 || get(head + n, 1) != 1) return false;
+    if (n == sizeof head - 1 || !get(head + n, 1)) return false;
     if (head[n] == '\n') break;
     n++;
   }
@@ -293,13 +415,47 @@ bool PcClient::receive(std::string& body, std::string& err) {
   const unsigned long long size = std::strtoull(head + 3, nullptr, 10);
   if (size > 256u << 20) return false;
   body.resize(size_t(size));
-  for (size_t at = 0; at < body.size();) {
-    const ssize_t r = get(&body[at], body.size() - at);
-    if (r <= 0) return false;
-    at += size_t(r);
-  }
+  if (!get(&body[0], body.size())) return false;
   err.clear();
   return true;
+}
+
+bool PcClient::can_pack() {
+  std::string body, err;
+  return ask("CAPS", body, err) && ("\n" + body).find("\npack=1\n") != std::string::npos;
+}
+
+bool PcClient::receive_packed(std::string& body, std::string& scratch, ZSTD_DCtx_s* zstd, std::string& err) {
+  std::string none;
+  if (!receive(none, err)) return false;
+  err = "network";
+  for (size_t at = 0;;) {
+    unsigned char h[8];
+    if (!get(reinterpret_cast<char*>(h), sizeof h)) return false;
+    const size_t raw = h[0] | h[1] << 8 | h[2] << 16 | size_t(h[3]) << 24, packed = h[4] | h[5] << 8 | h[6] << 16 | size_t(h[7]) << 24;
+    if (!raw && !packed) {
+      if (at == body.size()) err.clear();
+      return at == body.size();
+    }
+    if (!raw) {
+      char why[33] = "";
+      if (packed >= sizeof why || !get(why, packed)) return false;
+      err = why;
+      return false;
+    }
+    if (raw > kChunk || raw > body.size() - at || !packed || packed > raw) return false;
+    if (packed == raw) {
+      if (!get(&body[at], raw)) return false;
+    } else {
+      scratch.resize(kChunk);
+      if (!get(&scratch[0], packed)) return false;
+      if (!zstd || ZSTD_decompressDCtx(zstd, &body[at], raw, scratch.data(), packed) != raw) {
+        err = "bad data";
+        return false;
+      }
+    }
+    at += raw;
+  }
 }
 
 bool PcClient::ask(const std::string& line, std::string& body, std::string& err) {
@@ -346,128 +502,269 @@ bool PcClient::tree(uint32_t appid, std::vector<PcFile>& out, std::string& err) 
 
 uint64_t pc_copy_left(const std::vector<PcFile>& files, const std::string& dir, const std::string& journal) {
   const std::set<std::string> done = journal_load(journal);
+  Sizes sizes;
   uint64_t left = 0;
   for (const PcFile& f : files)
-    if (!f.dir && !is_done(f, dir, done)) left += f.size;
+    if (!f.dir && !is_done(f, dir, done, sizes)) left += f.size;
   return left;
 }
 
 std::string pc_copy(const std::string& ip, int port, uint32_t appid, const std::vector<PcFile>& files, const std::string& dir,
-                    const std::string& journal, const std::function<bool(uint64_t, uint64_t)>& progress) {
+                    const std::string& journal, const std::function<bool(uint64_t, uint64_t)>& progress, PcCopyStats* stats) {
   const std::set<std::string> done = journal_load(journal);
   std::vector<const PcFile*> todo;
-  uint64_t total = 0, written = 0;
-  mkdir(dir.c_str(), 0777);
-  for (const PcFile& f : files) {
-    if (!safe_path(f.path)) return "path";
-    if (f.dir) {
-      mkdir((dir + "/" + f.path).c_str(), 0777);
-      continue;
+  uint64_t total = 0;
+  std::atomic<uint64_t> written{0}, fresh{0};   // fresh: in this run
+  PcCopyStats own;
+  PcCopyStats& st = stats ? *stats : own;
+  st = PcCopyStats();
+  {
+    Sizes sizes;
+    mkdir(dir.c_str(), 0777);
+    for (const PcFile& f : files) {
+      if (!safe_path(f.path)) return "path";
+      if (f.dir) {
+        mkdir((dir + "/" + f.path).c_str(), 0777);
+        continue;
+      }
+      total += f.size;
+      if (is_done(f, dir, done, sizes)) written += f.size;
+      else todo.push_back(&f);
     }
-    total += f.size;
-    if (is_done(f, dir, done)) written += f.size;
-    else todo.push_back(&f);
   }
   if (!progress(written, total)) return "stopped";
 
-  // Two threads so the network and the SD work at the same time.
-  struct Part { size_t file; bool last; std::string data; };
+  std::vector<std::unique_ptr<PcClient>> conns;
+  conns.push_back(std::make_unique<PcClient>());
+  if (!conns[0]->open(ip, port)) {
+    st.why = "cannot connect";
+    return "network";
+  }
+  st.packed = conns[0]->can_pack();
+
+  // One request each: many small files or part of a big one, in the order they are written.
+  struct Piece { size_t file; uint64_t off; size_t len; };
+  struct Batch { std::vector<Piece> pieces; size_t raw = 0; };
+  auto piece_line = [&](const Piece& p) {
+    const PcFile& f = *todo[p.file];
+    return std::to_string(f.size) + " " + std::to_string(f.time) + " " + std::to_string(p.off) + " " + std::to_string(p.len) + " " + f.path;
+  };
+  std::vector<Batch> batches;
+  const size_t most = st.packed ? kBatch : kChunk;
+  size_t list = 0;
+  for (size_t i = 0; i < todo.size(); i++) {
+    uint64_t off = 0;
+    do {
+      const size_t line = todo[i]->path.size() + 80;
+      if (batches.empty() || batches.back().raw == most || (batches.back().raw && !st.packed) || list + line > kBatchList) {
+        batches.emplace_back();
+        list = 0;
+      }
+      Batch& b = batches.back();
+      const size_t n = size_t(std::min<uint64_t>(most - b.raw, todo[i]->size - off));
+      b.pieces.push_back({i, off, n});
+      b.raw += n;
+      off += n;
+      list += line;
+    } while (off < todo[i]->size);
+  }
+
+  while (conns.size() < std::min(kConnections, batches.size())) {
+    auto c = std::make_unique<PcClient>();
+    if (!c->open(ip, port)) break;
+    conns.push_back(std::move(c));
+  }
+  st.connections = int(conns.size());
+
   std::mutex mu;
   std::condition_variable cv;
-  std::deque<Part> ready;
-  std::string failed;
-  bool stop = false, ended = false;
-  PcClient pc;
-  if (!pc.open(ip, port)) return "network";
-  std::thread net([&] {
-    struct Ask { size_t file; uint64_t off; size_t len; bool last; };
-    std::deque<Ask> sent;
-    size_t file = 0;
-    uint64_t off = 0;
-    std::string err;
-    while (file < todo.size() || !sent.empty()) {
+  std::map<size_t, std::string> ready;
+  std::string failed, why;
+  size_t next = 0;   // the batch being written
+  bool stop = false;
+  auto receive = [&](size_t me) {
+    any_core();
+    PcClient& pc = *conns[me];
+    const std::unique_ptr<ZSTD_DCtx, size_t (*)(ZSTD_DCtx*)> zstd(ZSTD_createDCtx(), ZSTD_freeDCtx);
+    const size_t ahead = conns.size() * (st.packed ? 3 : 6);
+    std::string scratch;
+    size_t asked = me;
+    for (size_t i = me; i < batches.size(); i += conns.size()) {
       {
         std::unique_lock<std::mutex> l(mu);
-        cv.wait(l, [&] { return stop || ready.size() < 8; });
-        if (stop) break;
+        cv.wait(l, [&] { return stop || !failed.empty() || i < next + kReady; });
+        if (stop || !failed.empty()) return;
       }
-      while (file < todo.size() && sent.size() < 6 && err.empty()) {
-        const PcFile& f = *todo[file];
-        Ask a = {file, off, size_t(std::min<uint64_t>(kChunk, f.size - off)), false};
-        a.last = off + a.len == f.size;
-        if (a.len && !pc.send("READ " + std::to_string(appid) + " " + std::to_string(f.size) + " " + std::to_string(f.time) + " " +
-                              std::to_string(off) + " " + std::to_string(a.len) + " " + f.path)) err = "network";
-        sent.push_back(a);
-        off += a.len;
-        if (a.last) { file++; off = 0; }
+      std::string err, data;
+      for (; err.empty() && asked < batches.size() && asked < i + ahead; asked += conns.size()) {
+        std::string lines;
+        if (!batches[asked].raw) continue;   // only empty files
+        for (const Piece& p : batches[asked].pieces)
+          if (p.len) lines += piece_line(p) + (st.packed ? "\n" : "");
+        const std::string id = std::to_string(appid) + " ";
+        // send() ends the last line
+        if (st.packed) lines.pop_back();
+        if (!pc.send(st.packed ? "PACK " + id + std::to_string(lines.size() + 1) + "\n" + lines : "READ " + id + lines)) err = "network";
       }
-      const Ask a = sent.front();
-      sent.pop_front();
-      Part p = {a.file, a.last, std::string()};
-      if (err.empty() && a.len && pc.receive(p.data, err) && p.data.size() != a.len) err = "changed";
+      const size_t raw = batches[i].raw;
+      if (err.empty() && raw) {
+        data.resize(raw);
+        if (!(st.packed ? pc.receive_packed(data, scratch, zstd.get(), err) : pc.receive(data, err)) && err.empty()) err = "network";
+        if (err.empty() && data.size() != raw) err = "changed";
+      }
       std::lock_guard<std::mutex> l(mu);
-      if (!err.empty()) {
+      if (err.empty()) ready[i] = std::move(data);
+      else if (failed.empty()) {
         failed = err;
-        break;
+        why = "connection " + std::to_string(me + 1) + ": " + (pc.why.empty() ? err : pc.why);
       }
-      ready.push_back(std::move(p));
       cv.notify_all();
+      if (!err.empty()) return;
     }
-    std::lock_guard<std::mutex> l(mu);
-    ended = true;
-    cv.notify_all();
-  });
+  };
+  std::vector<std::thread> net;
+  for (size_t i = 0; i < conns.size(); i++) net.emplace_back(receive, i);
 
   std::string result;
   FILE *out = nullptr, *log = std::fopen(journal.c_str(), "ab");
   long long flushed = now_ms();
   if (!log) result = "write " + journal;
   else std::fputc('\n', log);   // the last line may have been cut by a crash
-  for (size_t finished = 0; result.empty() && finished < todo.size();) {
-    Part p;
+  std::mutex log_mu;
+  auto finished = [&](const PcFile& f) {
+    std::lock_guard<std::mutex> l(log_mu);
+    std::fprintf(log, "%s\n", journal_line(f).c_str());
+    if (now_ms() - flushed > 1000 && std::fflush(log) == 0) flushed = now_ms();
+  };
+
+  // The small files of a batch are shared between this thread and the other writers.
+  struct Small { const PcFile* f; const char* data; };
+  std::vector<Small> small;
+  std::mutex small_mu;
+  std::condition_variable small_cv;
+  size_t taken = 0, turn = 0;
+  int busy = 0;
+  bool quit = false;
+  std::string small_bad;
+  auto one_small = [&] {   // false: none left
+    Small s;
+    {
+      std::lock_guard<std::mutex> l(small_mu);
+      if (taken == small.size() || !small_bad.empty()) return false;
+      s = small[taken++];
+    }
+    const std::string path = dir + "/" + s.f->path, bad = write_small(path, s.data, size_t(s.f->size));
+    if (!bad.empty()) {
+      std::lock_guard<std::mutex> l(small_mu);
+      if (small_bad.empty()) small_bad = "write " + path + " (" + bad + ")";
+      return false;
+    }
+    written += s.f->size;
+    fresh += s.f->size;
+    finished(*s.f);
+    return true;
+  };
+  std::vector<std::thread> writers;
+  for (int i = 1; i < kWriters; i++)
+    writers.emplace_back([&] {
+      any_core();
+      size_t seen = 0;
+      std::unique_lock<std::mutex> l(small_mu);
+      for (;;) {
+        small_cv.wait(l, [&] { return quit || turn != seen; });
+        if (quit) return;
+        seen = turn;
+        busy++;
+        l.unlock();
+        while (one_small()) {}
+        l.lock();
+        busy--;
+        small_cv.notify_all();
+      }
+    });
+  auto going = [&] { return progress(written, total); };
+
+  while (result.empty() && next < batches.size()) {
+    std::string data;
     {
       std::unique_lock<std::mutex> l(mu);
-      cv.wait_for(l, std::chrono::milliseconds(200), [&] { return !ready.empty() || ended; });
-      if (ready.empty()) {
-        if (ended) result = failed.empty() ? "network" : failed;
+      cv.wait_for(l, std::chrono::milliseconds(200), [&] { return ready.count(next) || !failed.empty(); });
+      const auto it = ready.find(next);
+      if (it == ready.end()) {
+        result = failed;
         l.unlock();
-        if (result.empty() && !progress(written, total)) result = "stopped";
+        if (result.empty() && !going()) result = "stopped";
         continue;
       }
-      p = std::move(ready.front());
-      ready.pop_front();
+      data = std::move(it->second);
+      ready.erase(it);
+      next++;
       cv.notify_all();
     }
-    const PcFile& f = *todo[p.file];
-    const std::string path = dir + "/" + f.path;
-    if (!out) {
-      out = std::fopen(path.c_str(), "wb");
-      if (out) std::setvbuf(out, nullptr, _IONBF, 0);   // already written in whole parts
+    size_t at = 0;
+    small.clear();
+    for (const Piece& p : batches[next - 1].pieces) {
+      const PcFile& f = *todo[p.file];
+      if (p.len == f.size) {
+        small.push_back({&f, data.data() + at});
+        at += p.len;
+        continue;
+      }
+      const std::string path = dir + "/" + f.path;
+      const bool last = p.off + p.len == f.size;
+      if (!out) {
+        out = std::fopen(path.c_str(), "wb");
+        if (out) std::setvbuf(out, nullptr, _IONBF, 0);   // already written in whole parts
+      }
+      bool ok = out && std::fwrite(data.data() + at, 1, p.len, out) == p.len;
+      if (last || !ok) {
+        if (out) ok = std::fclose(out) == 0 && ok;
+        out = nullptr;
+      }
+      if (!ok) {
+        result = "write " + path;
+        break;
+      }
+      at += p.len;
+      written += p.len;
+      fresh += p.len;
+      if (last) finished(f);
+      if (!going()) {
+        result = "stopped";
+        break;
+      }
     }
-    bool ok = out && std::fwrite(p.data.data(), 1, p.data.size(), out) == p.data.size();
-    if (p.last || !ok) {
-      if (out) ok = std::fclose(out) == 0 && ok;
-      out = nullptr;
+    if (result.empty() && !small.empty()) {
+      {
+        std::lock_guard<std::mutex> l(small_mu);
+        taken = 0;
+        if (small.size() > 1) turn++;
+      }
+      small_cv.notify_all();
+      while (result.empty() && one_small())
+        if (!going()) result = "stopped";
+      std::unique_lock<std::mutex> l(small_mu);
+      taken = small.size();   // when stopped, the rest is left
+      small_cv.wait(l, [&] { return !busy; });
+      if (!small_bad.empty()) result = small_bad;
     }
-    if (!ok) {
-      result = "write " + path;
-      break;
-    }
-    written += p.data.size();
-    if (p.last) {
-      finished++;
-      std::fprintf(log, "%s\n", journal_line(f).c_str());
-      if (now_ms() - flushed > 1000 && std::fflush(log) == 0) flushed = now_ms();
-    }
-    if (!progress(written, total)) result = "stopped";
   }
   {
     std::lock_guard<std::mutex> l(mu);
     stop = true;
     cv.notify_all();
   }
-  pc.shutdown();
-  net.join();
+  {
+    std::lock_guard<std::mutex> l(small_mu);
+    quit = true;
+    small_cv.notify_all();
+  }
+  for (std::thread& t : writers) t.join();
+  for (auto& c : conns) c->shutdown();
+  for (std::thread& t : net) t.join();
+  st.written = fresh;
+  going();
+  if (result == failed) st.why = why;
   if (out) std::fclose(out);
   if (log && std::fclose(log) != 0 && result.empty()) result = "write " + journal;
   return result;

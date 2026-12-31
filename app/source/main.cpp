@@ -225,16 +225,18 @@ constexpr u64 kSaveWaitMs = 45000;
 
 bool prepare_launch(Shared& sh, uint32_t appid, const char* self, std::string& args) {
   auto fail = [&](const std::string& m) {
-    std::lock_guard<std::mutex> l(sh.mu);
-    sh.message = m;
-    sh.message_error = true;
-    sh.gen++;
-    sg_log(sh, "play %u: %s", appid, m.c_str());
+    {
+      std::lock_guard<std::mutex> l(sh.mu);
+      sh.message = m;
+      sh.message_error = true;
+      sh.gen++;
+    }
+    sg_log(sh, "play %u: %s", appid, m.c_str());   // takes sh.mu
     return false;
   };
   struct stat st;
   if (!envHasNextLoad()) return fail(tr("launch.no_nextload"));
-  if (update_running() && !modules_running()) return fail(tr("launch.updating"));   // Wine's files may be half replaced
+  if (update_status().state == UpdateStatus::Working) return fail(tr("launch.updating"));   // Wine's files may be half replaced
   const char* wine = stat(SG_WINE_NRO, &st) == 0 ? SG_WINE_NRO : SG_WINE_NRO_OLD;
   if (stat(wine, &st) != 0) return fail(trf("launch.no_wine", {SG_WINE_NRO}));
   if (drm_files_missing(SG_WINE_STEAM_DIR)) sg_log(sh, "play %u: the files for Steam's DRM are missing, some games will not start", appid);
