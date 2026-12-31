@@ -49,6 +49,9 @@ license. They are not part of `out/`. Whoever distributes them must offer the so
 linked into them: FEX, GStreamer, GLib, FFmpeg, capstone and the console's libraries. The devkit's FFmpeg is built with its
 GPL parts, so `wine.nro` as a whole is under the GPL 2 or later.
 
+DXVK (zlib license) and vkd3d-proton (LGPL 2.1), with our changes, come from
+[steamgrator-dxvk](https://github.com/marcussacana/steamgrator-dxvk), branch `horizon`.
+
 ## `steamgrator-proxy.exe`
 
 Our own code; it only uses the Windows API and the compiler's C++ library.

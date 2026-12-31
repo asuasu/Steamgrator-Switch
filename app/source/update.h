@@ -1,5 +1,4 @@
 // The running NRO can't be replaced, so the new one waits in steamgrator/update/ until the app closes or starts again.
-// the app leaves or starts again.
 // Packages are applied in order and version.txt is written after each one, so an interrupted update resumes.
 #pragma once
 #include <atomic>
@@ -50,6 +49,8 @@ std::string mediafire_extract(const std::string& html);
 
 // Limits what a package can write or remove on the SD.
 bool path_allowed(const std::string& rel);
+// The folder of the zip that stands for the root of the SD card ("" or ending in /), found from the app inside it.
+std::string package_root(const std::vector<std::string>& names);
 
 // Returns the status, -1 on a transport error. The sink returns false to stop.
 using Sink = std::function<bool(const uint8_t* p, size_t n)>;
@@ -74,6 +75,8 @@ struct UpdateStatus {
   int gen = 0;
 };
 
+// The folder that stands for the root of the SD card: the one above the app's NRO that holds steamgrator/wine/.
+std::string update_sd_root(const char* self);
 // log may be null and is called from the update's thread.
 void update_init(const std::string& root, void (*log)(const char* line));
 UpdateStatus update_status();

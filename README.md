@@ -14,6 +14,8 @@ What is in this repository:
 | `proxy/` | The PC program: takes the console to Steam and offers the games installed on the PC |
 | `wine/` | Valve's Wine with our port to the Switch 2, which runs the Windows games: source code, in [a repository of its own](../../../Steamgrator-Wine) (Git submodule) |
 
+DXVK, which gives the games Direct3D, is in [steamgrator-dxvk](https://github.com/marcussacana/steamgrator-dxvk), branch `horizon`.
+
 The build script here **does not build `wine/`**: that has its own steps, in
 [its README](../../../Steamgrator-Wine/blob/horizon/horizon/README.md). Without `wine.nro` the app signs in, shows the library
 and downloads games, but does not start any. Its place on the SD card is `steamgrator/wine/wine.nro`, outside `switch/`, so

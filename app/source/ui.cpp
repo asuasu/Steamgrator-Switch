@@ -441,8 +441,8 @@ struct FexOpt {
 };
 const std::vector<OptValue> kOnOff = {{"1", "val.on"}, {"0", "val.off"}};
 enum { kOptTSO, kOptVectorTSO, kOptMemcpyTSO, kOptVolatile, kOptX87, kOptMultiblock, kOptMaxInst,
-       kOptSMC, kOptL2, kOptL1, kOptABIFlags, kOptHud, kOptCompilers, kOptGpuMem,
-       kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptCorner, kOptParallelWake, kOptNullChecks };
+       kOptSMC, kOptL2, kOptL1, kOptABIFlags, kOptHud, kOptCompilers, kOptGpuMem, kOptTexLimit,
+       kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptCorner, kOptParallelWake, kOptNullChecks, kOptAtomics, kOptAlignedTSO, kOptLiterals };
 const std::vector<FexOpt> kFexOpts = {
     {"TSOEnabled", kOnOff, {"1", "1", "1", "0"}, false},
     {"VectorTSOEnabled", kOnOff, {"1", "0", "0", "0"}, true},
@@ -464,6 +464,8 @@ const std::vector<FexOpt> kFexOpts = {
     {"compilers", {{"1", "1"}, {"2", "2"}, {"3", "3"}, {"4", "4"}}, {"2", "2", "2", "2"}, false, false, "dxvk."},
     {"gpu_memory", {{"auto", "val.auto"}, {"1024", "1 GB"}, {"2048", "2 GB"}, {"3072", "3 GB"}, {"4096", "4 GB"}},
      {"2048", "2048", "2048", "2048"}, false, false, "dxvk."},
+    {"texture_limit", {{"0", "val.off"}, {"70", "70%"}, {"50", "50%"}, {"25", "25%"}, {"12", "12%"}, {"720p", "opt.texture_limit.v.720p"}, {"512p", "opt.texture_limit.v.512p"}, {"256p", "opt.texture_limit.v.256p"}, {"128p", "opt.texture_limit.v.128p"}},
+     {"0", "0", "0", "0"}, false, false, "dxvk."},
     {"lazy_reserve", kOnOff, {"1", "1", "1", "1"}, false, false, "mem."},
     {"extended_reserve", kOnOff, {"0", "0", "0", "0"}, false, false, "mem."},   // Unreal 5 needs 96 GB of address space
     {"parallel_programs", kOnOff, {"0", "0", "0", "0"}, false, false, "launch."},   // SG_PROCESSES in wine.nro
@@ -478,6 +480,9 @@ const std::vector<FexOpt> kFexOpts = {
      {"br", "br", "br", "br"}, false, false, "overlay."},
     {"parallel_wake", kOnOff, {"0", "0", "1", "1"}, false, true, "sync.", false},
     {"GuestNullChecks", kOnOff, {"1", "1", "1", "0"}, false},
+    {"UnalignedAtomicChecks", kOnOff, {"1", "1", "1", "1"}, false},
+    {"UnalignedTSOChecks", kOnOff, {"0", "0", "0", "0"}, true},
+    {"ConstantLiterals", kOnOff, {"0", "1", "1", "1"}, false},
 };
 std::string opt_text(const FexOpt& o, const char* part) {
   return tr((std::string("opt.") + o.key + "." + part).c_str());
@@ -489,14 +494,14 @@ struct FexCat { const char* id; std::vector<int> opts; };
 const std::vector<FexCat> kFexCats = {
     {"tso", {kOptTSO, kOptVectorTSO, kOptMemcpyTSO, kOptVolatile}},
     {"x87", {kOptX87}},
-    {"jit", {kOptMultiblock, kOptMaxInst, kOptABIFlags}},
+    {"jit", {kOptMultiblock, kOptMaxInst, kOptABIFlags, kOptLiterals}},
     {"cache", {kOptL2, kOptL1}},
-    {"dxvk", {kOptHud, kOptCompilers}},
+    {"dxvk", {kOptHud, kOptCompilers, kOptTexLimit}},
 };
 std::string cat_name(int c) { return tr((std::string("cat.") + kFexCats[size_t(c)].id).c_str()); }
 std::string cat_desc(int c) { return tr((std::string("cat.") + kFexCats[size_t(c)].id + ".desc").c_str()); }
 // Shown after the lender's three rows.
-const std::vector<int> kCompatOpts = {kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptParallelWake, kOptSMC, kOptNullChecks, kOptGpuMem};
+const std::vector<int> kCompatOpts = {kOptLazyReserve, kOptExtReserve, kOptPrograms, kOptVideoPool, kOptVideoSysmem, kOptCallRet, kOptKernelStack, kOptParallelWake, kOptSMC, kOptNullChecks, kOptAtomics, kOptAlignedTSO, kOptGpuMem};
 // legacy_lender is for old files without a "lender=" line.
 struct FexPreset { const char* key; bool legacy_lender; };
 constexpr FexPreset kPresets[] = {{"safe", false}, {"fast", true}, {"fastest", true}, {"unsafe", true}};
@@ -840,7 +845,7 @@ void settings_from(const SettingLines& kv) {
       g_lender_max = mb < kLenderMaxStep ? kLenderMaxStep : mb > kLenderMaxTop ? kLenderMaxTop : mb;
     }
     for (size_t i = 0; i < kFexOpts.size(); ++i) {
-      int j = opt_index(kFexOpts[i], v);
+      int j = opt_index(kFexOpts[i], i == kOptTexLimit && v == "1" ? "720p" : v);   // "1": older settings files
       if (k == std::string(kFexOpts[i].prefix) + kFexOpts[i].key && j >= 0) g_opt[i] = j;
     }
   }
@@ -1883,6 +1888,11 @@ void sync(Shared& sh) {
     V.texts.erase("acct-avatar");
     V.dirty = true;
   }
+  static bool told_low_host = false;
+  if (sh.low_host && !told_low_host && pick_screen() == Screen::Library) {
+    told_low_host = true;
+    toast_error(tr("state.low_host"));
+  }
   // Login and the error screen show theirs in place.
   if (!sh.message.empty()) {
     const Screen s = pick_screen();
@@ -1896,7 +1906,7 @@ void sync(Shared& sh) {
   V.cancelling = sh.cancel;
   {
     uint64_t done = sh.done, total = sh.total;
-    int pct = total ? int(std::min<uint64_t>(100, done * 100 / total)) : -1;
+    int pct = total && !sh.preparing ? int(std::min<uint64_t>(100, done * 100 / total)) : -1;
     if (pct != V.pct) {
       V.pct = pct;
       V.dirty = true;
@@ -2798,6 +2808,8 @@ void update_detail(Shared& sh) {
     state = tr("state.interrupted_update");
   if (over && !cur && !V.deleting && V.confirm_delete != appid)
     state += (state.empty() ? "" : " ") + trf("state.ram_warning", {ram_text(over), std::to_string(ram_warn_gb())});
+  if (sh.low_host && !cur && !V.deleting && V.confirm_delete != appid)
+    state += (state.empty() ? "" : " ") + std::string(tr("state.low_host"));
   set_text("d-state", state);
 
   set_class("progress", "show", cur);
@@ -2806,7 +2818,8 @@ void update_detail(Shared& sh) {
     double t = now_s();
     if (V.prog_t && t - V.prog_t < 0.25 && t >= V.prog_t) return;
     V.prog_t = t;
-    if (!total) {   // the first sample is only the base
+    const bool preparing = !total || sh.preparing;
+    if (preparing) {   // the first sample is only the base
       V.speed_t = 0;
       V.speed = 0;
     } else if (!V.speed_t || done < V.speed_bytes) {
@@ -2822,8 +2835,9 @@ void update_detail(Shared& sh) {
     std::string p;
     if (V.cancelling) {
       p = tr("progress.cancelling");
-    } else if (!total) {
-      p = tr("progress.preparing");
+    } else if (preparing) {
+      const uint32_t files = sh.prep_total;
+      p = files ? trf("progress.preparing_files", {std::to_string(sh.prep_done), std::to_string(files)}) : std::string(tr("progress.preparing"));
     } else {
       char t1[32];
       std::snprintf(t1, sizeof t1, "%d%%", int(pct));

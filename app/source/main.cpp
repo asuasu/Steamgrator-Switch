@@ -375,6 +375,7 @@ void fatal_screen(PadState& pad, const char* what) {
 
 int main(int argc, char** argv) {
   const char* self = argc > 0 ? argv[0] : nullptr;
+  const std::string sd_root = update_sd_root(self);
   std::string launch_args;
   mkdir(SG_DIR, 0777);
   padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -390,7 +391,7 @@ int main(int argc, char** argv) {
   sg_log(sh, "steamgrator.nro %s (libsteamcore %s)", update_installed_version().c_str(), sc_version());
   {   // before romfs opens this file
     std::string msg;
-    const bool swapped = update_swap_nro("sdmc:", self, msg);
+    const bool swapped = update_swap_nro(sd_root, self, msg);
     if (!msg.empty()) sg_log(sh, "update: %s", msg.c_str());
     if (swapped && envHasNextLoad()) {
       envSetNextLoad(self && *self ? self : "sdmc:/switch/steamgrator.nro", self && *self ? self : "sdmc:/switch/steamgrator.nro");
@@ -400,7 +401,8 @@ int main(int argc, char** argv) {
   bool romfs = R_SUCCEEDED(romfsInit());
   if (!romfs) sg_log(sh, "warning: romfs did not mount (built-in theme and cacert.pem unavailable)");
   i18n_init(ui_log);   // before any text
-  update_init("sdmc:", ui_log);
+  if (sd_root != "sdmc:") sg_log(sh, "update: files go to %s", sd_root.c_str());
+  update_init(sd_root, ui_log);
   setup_proxy(sh);
   setup_ca(sh, romfs);
   mkdir(SG_OFFLINE_DIR, 0777);
@@ -423,6 +425,11 @@ int main(int argc, char** argv) {
 
   setup_sockets(sh);
   if (!sg_offline_mode()) sh.hold_login = ui_start_update();
+  u64 sysres = 0;   // without it the games cannot get memory on demand
+  if (R_SUCCEEDED(svcGetInfo(&sysres, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0)) && !sysres) {
+    sh.low_host = true;
+    sg_log(sh, "host title has no system resource: games get less memory; open the hbmenu over another game");
+  }
   Result rc = 0;
   Thread worker;
   // Lower priority than the UI thread, equal ones starve each other.
@@ -729,7 +736,7 @@ int main(int argc, char** argv) {
   if (romfs) romfsExit();
   // romfs no longer reads this NRO, so it can be replaced.
   std::string msg;
-  update_swap_nro("sdmc:", self, msg);
+  update_swap_nro(sd_root, self, msg);
   if (!msg.empty()) sg_log(sh, "update: %s", msg.c_str());
   const char* me = self && *self ? self : "sdmc:/switch/steamgrator.nro";
   if (!launch_args.empty()) envSetNextLoad(SG_WINE_NRO, launch_args.c_str());

@@ -51,6 +51,7 @@ struct Shared {
   std::string pc_ip_typed;
   std::atomic<bool> skip_pc{false};
   bool offline = false;
+  bool low_host = false;   // set before the UI's first frame
   std::vector<AppEntry> apps;
   int apps_gen = 0;
   std::string message;         // already in the app's language
@@ -59,6 +60,8 @@ struct Shared {
   uint32_t install_appid = 0;
   std::string install_name;
   std::atomic<uint64_t> done{0}, total{0};
+  std::atomic<bool> preparing{false};   // the install is still checking the SD
+  std::atomic<uint32_t> prep_done{0}, prep_total{0};   // files
   std::atomic<uint64_t> sd_free{0}, sd_total{0};   // 0 = not known yet
 
   // The UI replaces cover_want, most wanted first, and drains covers_ready.

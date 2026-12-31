@@ -1074,6 +1074,9 @@ struct Worker {
     Progress* p = static_cast<Progress*>(u);
     p->sh->done = done;
     p->sh->total = total;
+    p->sh->prep_done = p->s->prep_done;
+    p->sh->prep_total = p->s->prep_total;
+    p->sh->preparing = p->s->preparing;
     if (p->sh->cancel || p->sh->quit || p->sh->leave) p->s->dead = true;   // sc_abort would close the socket under the core
   }
 
@@ -1276,6 +1279,7 @@ struct Worker {
     }
     sh.done = 0;
     sh.total = 0;
+    sh.preparing = false;
     sh.cancel = false;
     std::string dir = std::string(SG_LIBRARY_DIR) + "/" + std::to_string(appid);
     mkdir(SG_DIR, 0777);
