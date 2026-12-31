@@ -12,6 +12,9 @@ saves.
 - Uses the proxy in the console's internet settings.
 - **Compatibility** settings for the screen resolution (720p or 1080p) and the reported graphics card.
 - In Wine: replacing existing files, for games that could not save, and the Documents folder's registry entry.
+- In Wine, for programs that crashed or refused to start: signature checks, the Windows 10 version, memory for big programs,
+  and fixes in the x86 translator (FEX). Those need FEX's DLLs built from this fork too.
+- Games use a plain web proxy when it has no SOCKS5 port.
 - It never updates itself, so an upstream release does not replace it. Recommended game settings and optional modules still
   come from upstream.
 
